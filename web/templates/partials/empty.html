@@ -1,0 +1,11 @@
+{# 空态：必须回答"为什么是空的 + 下一步怎么做"（docs/02 §5.6）
+   用法：{% with empty_title="…", empty_hint="…", empty_cmd="…" %}{% include "partials/empty.html" %}{% endwith %} #}
+{% set cmd = empty_cmd | default(none) %}
+<div class="empty">
+  <div class="empty-title">{{ empty_title | default("暂无数据") }}</div>
+  {% if empty_hint %}<p class="empty-hint">{{ empty_hint }}</p>{% endif %}
+  {% if cmd %}
+    <pre class="empty-cmd"><code>{{ cmd }}</code></pre>
+    <button class="btn btn-ghost" type="button" data-tl-copy="{{ cmd }}">复制命令</button>
+  {% endif %}
+</div>

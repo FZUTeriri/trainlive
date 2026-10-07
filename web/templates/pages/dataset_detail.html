@@ -1,0 +1,118 @@
+{% extends "layout/base.html" %}
+
+{% block content %}
+{% if not dataset %}
+  {% with empty_title="数据集不存在",
+          empty_hint="该 dataset_id 在库中没有记录。回到数据集列表重新选择。" %}
+    {% include "partials/empty.html" %}
+  {% endwith %}
+{% else %}
+<section class="sec">
+  <div class="sec-head">
+    <h2>{{ dataset.name }}</h2>
+    <span class="badge">{{ dataset.role }}</span>
+    <span class="badge badge-muted">{{ dataset.format | dash }}</span>
+    <a class="btn btn-ghost" href="/datasets">← 返回列表</a>
+  </div>
+
+  <div class="kpis kpis-4">
+    <div class="kpi">
+      <div class="kpi-label">大小 / 文件数</div>
+      <div class="kpi-value num">{{ dataset.size_bytes | fmt_bytes }}</div>
+      <div class="kpi-sub muted">{{ dataset.file_count | fmt_int }} 个文件</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">样本数</div>
+      <div class="kpi-value num">{{ dataset.num_samples | fmt_int }}</div>
+      <div class="kpi-sub muted">token 数 {{ dataset.num_tokens | fmt_int }}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">sha256</div>
+      <div class="kpi-value mono small" data-tl-copy="{{ dataset.sha256 | dash }}">{{ dataset.sha256 | short_hash(16) }}</div>
+      <div class="kpi-sub muted">单文件=文件哈希；目录=清单哈希</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">位置</div>
+      <div class="kpi-value kpi-value-text small mono">{{ dataset.location.node_id | dash }} · {{ dataset.location.storage | dash }}</div>
+      <div class="kpi-sub muted">
+        {% if dataset.created_at_unix_ms %}登记于 {{ dataset.created_at_unix_ms | ts_tag }}{% else %}登记时间未知{% endif %}
+      </div>
+    </div>
+  </div>
+
+  <div class="cols">
+    <div>
+      <h3 class="h3">元信息</h3>
+      {% if dataset.meta_rows %}
+        <table class="tbl tbl-tight">
+          <tbody>
+            {% for row in dataset.meta_rows %}
+              <tr><th>{{ row.key }}</th><td>{{ row.value }}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% else %}
+        <p class="muted">无结构化 meta（客户端能便宜取得才上报，抽不到就为 null）。</p>
+      {% endif %}
+
+      {% if dataset.schema_fields %}
+        <h3 class="h3">数据结构 <span class="muted small">{{ dataset.schema_format | dash }}</span></h3>
+        <table class="tbl tbl-tight">
+          <thead><tr><th>字段</th><th>类型</th><th>说明</th></tr></thead>
+          <tbody>
+            {% for f in dataset.schema_fields %}
+              <tr><td class="mono">{{ f.name | dash }}</td><td class="mono small">{{ f.type | dash }}</td><td class="small">{{ f.desc | dash }}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% endif %}
+
+      {% if dataset.path %}
+        <h3 class="h3">路径</h3>
+        <div class="mono small" data-tl-copy="{{ dataset.path }}">{{ dataset.path }}</div>
+      {% endif %}
+    </div>
+
+    <div>
+      <h3 class="h3">元信息查看器（只读 · YAML/JSON 高亮）</h3>
+      {% if meta_preview.available and meta_preview.text %}
+        <pre class="tl-viewer" data-tl-viewer data-lang="{{ meta_preview.language }}">{{ meta_preview.text }}</pre>
+        <p class="muted small">
+          只读（CodeMirror 6，<code>editable:false</code>）；文本按纯文本渲染，绝不作为 HTML 解析。
+          {% if meta_preview.truncated %}内容已截断（默认 256 KiB / 2000 行）。{% endif %}
+        </p>
+      {% else %}
+        <p class="muted">暂无元信息可展示。</p>
+      {% endif %}
+    </div>
+  </div>
+
+  <h3 class="h3">文件清单</h3>
+  {% if files %}
+    <div class="tablewrap">
+      <table class="tbl">
+        <thead><tr><th>相对路径</th><th>大小</th><th>修改时间</th></tr></thead>
+        <tbody>
+          {% for f in files %}
+            <tr>
+              <td class="mono small">{{ f.path | dash }}</td>
+              <td class="num">{{ f.size_bytes | fmt_bytes }}</td>
+              <td class="num">{{ f.mtime_ms | ts_tag }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% elif files_available %}
+    {% with empty_title="文件清单为空", empty_hint="该数据集登记时没有文件（或路径下没有可列出的文件）。" %}
+      {% include "partials/empty.html" %}
+    {% endwith %}
+  {% else %}
+    {% with empty_title="暂无可列出的文件清单",
+            empty_hint=files_reason or "文件系统不可达或未提供文件清单接口。清单缺失时显示为空，不用占位数据填充。" %}
+      {% include "partials/empty.html" %}
+    {% endwith %}
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

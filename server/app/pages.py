@@ -583,6 +583,10 @@ def norm_health(counters: Any, expected_missing: Any = None, *, extra: str | Non
     backlog = num(counters.get("buffer_backlog_batches")) or 0.0
 
     missing_total = 0.0
+    # `expected_missing` 由服务端放在 `runs.counters.expected_missing`（§2.10），
+    # 也可能由调用方直接传入；两者取其一，避免把缺口算成 0。
+    if expected_missing is None:
+        expected_missing = counters.get("expected_missing")
     if isinstance(expected_missing, Mapping):
         missing_total = _sum_nums(expected_missing.values()) or 0.0
     else:
@@ -742,6 +746,7 @@ def norm_run(raw: Any) -> dict | None:
     loss = first_num(
         raw,
         (
+            ("last_loss",),  # server-core `_run_brief` 的列名
             ("latest_metrics", "train/loss"),
             ("latest", "train/loss"),
             ("final_metrics", "train/loss"),
@@ -766,6 +771,11 @@ def norm_run(raw: Any) -> dict | None:
         best_val = num(best.get("value"))
     if best_val is None:
         best_val = first_num(raw, (("best_val_loss",), ("summary", "val/loss.best")))
+    # 列表行只有 `best_val_loss`（没有逐点 val 值）：用它顶替，但要标明是"最优"
+    val_loss_is_best = False
+    if val_loss is None and best_val is not None:
+        val_loss = best_val
+        val_loss_is_best = True
 
     assets = norm_assets(raw.get("assets"))
     asset_summary = as_mapping(raw.get("asset_summary"))
@@ -797,10 +807,11 @@ def norm_run(raw: Any) -> dict | None:
         "duration_s": duration_s,
         "last_step": int(last_step) if last_step is not None else None,
         "total_steps": int(total_steps) if total_steps is not None else None,
-        "progress_pct": pct,
+        "progress_pct": pct if pct is not None else first_num(raw, (("progress_pct",),)),
         "eta_s": num(raw.get("eta_s")),
         "loss": loss,
         "val_loss": val_loss,
+        "val_loss_is_best": val_loss_is_best,
         "best_val_loss": best_val,
         "best_metric": dict(best) if best else None,
         "node_count": len(nodes) or None,
@@ -1283,6 +1294,10 @@ def norm_assets(payload: Any) -> list[dict]:
         model_ref = as_mapping(asset.get("model_ref"))
         location = as_mapping(asset.get("location"))
         state = archive.get("state") or asset.get("archive_state") or "none"
+        completeness = as_mapping(asset.get("completeness"))
+        complete = completeness.get("complete")
+        if complete is None and asset.get("incomplete") is not None:
+            complete = not bool(asset.get("incomplete"))
         out.append(
             {
                 "asset_id": asset.get("asset_id") or asset.get("id"),
@@ -1307,6 +1322,14 @@ def norm_assets(payload: Any) -> list[dict]:
                 "archive_state_label": archive_label(state),
                 "target_path": archive.get("target_path"),
                 "job_id": archive.get("job_id"),
+                # F13（v1.1）：checkpoint 是否写完的判据（不是"目录存在"）
+                "complete": complete,
+                "incomplete_reason": completeness.get("reason"),
+                "checkpointed_iteration": as_int(completeness.get("checkpointed_iteration")),
+                "shard_count": as_int(completeness.get("shards")),
+                "incomplete": complete is False,
+                "dedup_ratio": num(asset.get("dedup_ratio")),
+                "unique_bytes": num(asset.get("unique_bytes")),
                 "tags": as_mapping(asset.get("tags")),
                 "raw": dict(asset),
             }
@@ -1358,6 +1381,19 @@ def norm_archive_jobs(payload: Any) -> list[dict]:
     return out
 
 
+def _tags_list(raw: Any) -> list[str]:
+    """tags 可能是 list（schema）或 dict（DB 的 JSONB 列）—— 两种都要能显示。"""
+    if isinstance(raw, Mapping):
+        out = []
+        for key, value in raw.items():
+            if value is None or value is True or value == "":
+                out.append(str(key))
+            else:
+                out.append(f"{key}={value}")
+        return out
+    return [str(t) for t in as_list(raw)]
+
+
 def norm_datasets(payload: Any) -> list[dict]:
     data = payload if isinstance(payload, (list, tuple)) else as_mapping(payload).get("datasets")
     out = []
@@ -1380,7 +1416,7 @@ def norm_datasets(payload: Any) -> list[dict]:
                 "sha256": ds.get("sha256"),
                 "source": meta.get("source"),
                 "previewable": ds.get("previewable"),
-                "tags": [str(t) for t in as_list(ds.get("tags"))],
+                "tags": _tags_list(ds.get("tags")),
                 "run_refs": [str(r) for r in as_list(ds.get("run_refs"))],
                 "created_at_unix_ms": ms_from(ds.get("created_at_unix_ms") or ds.get("created_at")),
                 "meta": dict(meta),
@@ -1455,6 +1491,18 @@ def norm_nodes(payload: Any) -> list[dict]:
         count = as_int(npu.get("count"))
         if count is None:
             count = as_int(node.get("npu_count"))
+        if not disk:
+            # server-core 的 list_nodes 把磁盘信息放在 sys_snapshot.mounts 里
+            mounts = as_list(pick(node, "sys_snapshot", "mounts"))
+            for mount in mounts:
+                mount_map = as_mapping(mount)
+                if mount_map and str(mount_map.get("path")) in ("/", "/home", "/share"):
+                    disk = {
+                        "path": mount_map.get("path"),
+                        "free_bytes": num(mount_map.get("free_bytes")),
+                        "total_bytes": num(mount_map.get("size_bytes")) or num(mount_map.get("total_bytes")),
+                    }
+                    break
         out.append(
             {
                 "node_id": node.get("node_id") or "—",
@@ -1484,21 +1532,7 @@ def norm_nodes(payload: Any) -> list[dict]:
 
 def norm_usage_from_stats(stats: Any) -> dict:
     """从 Q15 stats 中提取归档/磁盘水位（键名多形态兼容）。"""
-    data = as_mapping(stats)
-    for key in ("archive_usage", "archive", "share_usage", "share", "disk_usage", "disk", "storage", "usage"):
-        candidate = data.get(key)
-        if isinstance(candidate, Mapping) and any(
-            k in candidate
-            for k in (
-                "total_bytes", "total", "free_bytes", "free", "used_bytes", "pct", "percent",
-                "quota_bytes", "fs_total_bytes", "fs_free_bytes", "used_ratio",
-            )
-        ):
-            usage = norm_usage(candidate)
-            if usage["available"]:
-                usage["path"] = usage["path"] or f"stats.{key}"
-                return usage
-    return norm_usage(None)
+    return usage_from_scopes(stats)
 
 
 def norm_stats(stats: Any) -> dict:
@@ -1550,14 +1584,29 @@ def norm_stats(stats: Any) -> dict:
     }
 
 
+_USAGE_KEYS = ("archive_usage", "archive", "share_usage", "share", "disk_usage", "disk", "storage", "usage")
+
+
 def usage_from_scopes(*candidates: Any) -> dict:
-    """按优先级挑第一个"有数据"的容量来源：`archive_usage()` → 统计里的容量字段 → 作业列表里的 usage。"""
+    """按优先级挑第一个"有数据"的容量来源。
+
+    候选可以是 `store.archive_usage()` 的返回、`get_stats()` 的返回（容量可能在
+    `share`/`usage` 等子键下）、或 `list_archive_jobs()` 返回里的 `usage`。
+    """
     for candidate in candidates:
         if candidate is None:
             continue
         usage = norm_usage(candidate)
         if usage["available"]:
             return usage
+        data = as_mapping(candidate)
+        for key in _USAGE_KEYS:
+            nested = data.get(key)
+            if isinstance(nested, Mapping):
+                usage = norm_usage(nested)
+                if usage["available"]:
+                    usage["path"] = usage["path"] or f"{key}"
+                    return usage
     return norm_usage(None)
 
 
@@ -1601,6 +1650,18 @@ def norm_incremental(payload: Any) -> dict:
                         metrics.append(
                             {"stream": str(stream), "metric": metric, "step": point[0], "value": point[1], "ts_ms": point[2]}
                         )
+            continue
+        # server-core 的形状： [{"stream": "train", "series": [{metric, unit, points}]}]
+        stream_series = item_map.get("series")
+        if isinstance(stream_series, (list, tuple)):
+            stream = str(item_map.get("stream") or "train")
+            for s in stream_series:
+                s_map = as_mapping(s)
+                metric = s_map.get("metric") or "—"
+                for point in points_of(s_map):
+                    metrics.append(
+                        {"stream": stream, "metric": metric, "step": point[0], "value": point[1], "ts_ms": point[2]}
+                    )
     events = norm_events(data.get("events")) if data.get("events") is not None else []
     hw_raw = data.get("hw_latest") if data.get("hw_latest") is not None else data.get("hw")
     return {
@@ -1717,12 +1778,34 @@ def norm_hw_series(payload: Any) -> dict:
 
 
 def norm_system(payload: Any) -> dict:
-    """Q7 `system` 归一化：最新快照 + 历史。"""
+    """Q7 `system` 归一化：最新快照 + 历史。
+
+    兼容：
+    * `{"latest": {...}, "history": [...]}`（契约形状）
+    * `server-core` 的 `{"run_id":…, "nodes": {node_id: {ts_unix_ms, doc: {...}}}}`（按节点分组的快照）
+    * 直接一份裸快照（含 host/accelerator/software/topology）
+    """
     if payload is None:
         return {"available": False, "latest": None, "history": [], "nodes": []}
     data = as_mapping(payload)
     latest = data.get("latest") or data.get("snapshot") or data.get("current")
     history = as_list(data.get("history") or data.get("snapshots"))
+
+    grouped = data.get("nodes")
+    if latest is None and isinstance(grouped, Mapping) and grouped:
+        snapshots = []
+        for node_id, item in grouped.items():
+            item_map = as_mapping(item)
+            doc = as_mapping(item_map.get("doc"))
+            merged = dict(doc) if doc else dict(item_map)
+            merged.setdefault("node_id", item_map.get("node_id") or node_id)
+            merged.setdefault("ts_unix_ms", item_map.get("ts_unix_ms"))
+            merged.setdefault("snapshot_id", item_map.get("snapshot_id"))
+            snapshots.append(merged)
+        if snapshots:
+            latest = snapshots[0]
+            history = snapshots[1:] + history
+
     if latest is None and not history and data:
         # 直接给了一份快照
         if any(key in data for key in ("host", "accelerator", "software", "topology")):
@@ -1837,7 +1920,7 @@ def shell_context(issues: PageIssues) -> dict:
     """顶栏共用：归档容量水位 + 采集健康角标（每个页面都有）。"""
     stats_raw = call("get_stats", window="24h", issues=issues, default=None)
     stats = norm_stats(stats_raw)
-    usage = norm_usage_from_stats(stats_raw)
+    usage = usage_from_scopes(call("archive_usage", issues=issues, default=None), stats_raw)
     global_health = {
         "level": "unknown",
         "label": "无上报数据",
@@ -2133,9 +2216,14 @@ def page_models(
             default=None,
         )
     )
-    jobs = norm_archive_jobs(call("list_archive_jobs", limit=50, issues=issues, default=None))
+    jobs_raw = call("list_archive_jobs", limit=50, issues=issues, default=None)
+    jobs = norm_archive_jobs(jobs_raw)
     stats_raw = call("get_stats", window="24h", issues=issues, default=None)
-    usage = norm_usage_from_stats(stats_raw)
+    usage = usage_from_scopes(
+        call("archive_usage", issues=issues, default=None),
+        as_mapping(jobs_raw).get("usage"),
+        stats_raw,
+    )
 
     families: dict[str, list[dict]] = {}
     for asset in assets:

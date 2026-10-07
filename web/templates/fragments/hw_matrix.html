@@ -1,0 +1,85 @@
+{# 节点 × 卡矩阵（热力方格）+ 指标族新鲜度。
+   卡数完全来自数据：`node.cards` 有几个就渲染几个（QWEN6 是 4 卡，CP0 是 8 卡），绝不硬编码 8。
+   指标新鲜度按 F3 v1.1 的三级通道分别展示；本样本未刷新的指标显示 —，不用旧值冒充。 #}
+{% macro cell(label, text, metric) %}
+  {% set fu = freshness_map.get(metric) if freshness_map else none %}
+  <span title="{{ (fu.tier ~ ' · ' ~ fu.label ~ ' · 采集间隔 ' ~ fu.interval_hint) if fu else metric }}{% if fu and fu.age_s is not none %} · 上次 {{ fu.age_s | fmt_num(0) }} s 前{% elif fu %} · 本次样本未包含{% endif %}">{{ label }} {{ text }}</span>
+{% endmacro %}
+
+{% if hw_latest and hw_latest.has_data %}
+  <div class="nodes">
+    {% for node in hw_latest.nodes %}
+      <div class="nodecard" data-node-id="{{ node.node_id }}">
+        <div class="nodecard-head">
+          <strong>{{ node.node_id }}</strong>
+          <span class="muted small">
+            {{ node.card_count }} 卡 ·
+            采样间隔 {% if node.interval_s is not none %}{{ node.interval_s | fmt_num(0) }} s{% else %}—{% endif %} ·
+            {% if node.age_s is not none %}{{ node.age_s | fmt_ago }}{% else %}时间未知{% endif %}
+          </span>
+          {% if node.partial %}<span class="badge badge-warn" title="本次为部分采样：慢层 T3 字段轮转抽卡，未刷新的字段为 null">部分采样</span>{% endif %}
+        </div>
+        <div class="cardgrid" data-card-count="{{ node.card_count }}">
+          {% for card in node.cards %}
+            <div class="cardcell {{ card.cell_class }}" data-card-id="{{ card.card_id }}">
+              <div class="cc-head">
+                <span class="cc-id">卡 {{ card.card_id if card.card_id is not none else '—' }}</span>
+                <span class="cc-health">{{ card.health | dash }}</span>
+              </div>
+              <div class="cc-util num">
+                {% if card.util_pct is not none %}{{ card.util_pct | fmt_num(0) }}%{% else %}—{% endif %}
+              </div>
+              <div class="cc-rows">
+                {{ cell('显存', (card.hbm_used_pct | fmt_num(0) ~ '%') if card.hbm_used_pct is not none else '—', 'hbm_used_pct') }}
+                {{ cell('温度', (card.temp_celsius | fmt_temp ~ '°C') if card.temp_celsius is not none else '—', 'temp_celsius') }}
+                {{ cell('功耗', (card.power_watts | fmt_num(1) ~ 'W') if card.power_watts is not none else '—', 'power_watts') }}
+                {{ cell('AICore', (card.aicore_pct | fmt_num(0) ~ '%') if card.aicore_pct is not none else '—', 'aicore_pct') }}
+              </div>
+            </div>
+          {% endfor %}
+        </div>
+        <div class="nodecard-foot muted small">
+          <span>平均利用率 {{ node.avg_util_pct | fmt_pct }}</span>
+          <span>最高温 {{ node.max_temp_celsius | fmt_temp }}°C</span>
+          <span>合计功耗 {{ node.sum_power_watts | fmt_num(0) }} W</span>
+          <span>平均显存 {{ node.avg_hbm_pct | fmt_pct }}</span>
+          {% if node.host.cpu_util_pct is not none %}<span>CPU {{ node.host.cpu_util_pct | fmt_pct }}</span>{% endif %}
+          {% if node.host.mem_used_pct is not none %}<span>内存 {{ node.host.mem_used_pct | fmt_pct }}</span>{% endif %}
+        </div>
+      </div>
+    {% endfor %}
+  </div>
+
+  {% if freshness %}
+    <div class="freshbar">
+      <span class="freshbar-title muted small">各指标族的最后更新时间（三级通道，间隔差两个数量级 —— 不要当成同一时刻）：</span>
+      <div class="freshrow">
+        {% for fr in freshness %}
+          <span class="fresh {% if fr.stale %}fresh-stale{% else %}fresh-ok{% endif %}"
+                title="{{ fr.tier }} 通道 · 采集间隔 {{ fr.interval_hint }}{% if fr.stale %} · 超过 {{ fr.stale_after_s | fmt_num(0) }} s 未更新，按过期处理{% endif %}">
+            <b>{{ fr.tier }}</b> {{ fr.label }}
+            <span class="muted">({{ fr.interval_hint }})</span>
+            {% if fr.age_s is not none %}
+              <span class="num">{{ fr.age_s | fmt_ago }}</span>
+            {% else %}
+              <span class="muted">本次样本未包含</span>
+            {% endif %}
+          </span>
+        {% endfor %}
+      </div>
+      {% if tier_notes %}
+        <div class="muted small">
+          {% for note in tier_notes %}
+            {{ note.tier }} = <span class="mono">{{ note.source }}</span>（{{ note.interval }}，{{ note.fields }}）
+            {% if not loop.last %}·{% endif %}
+          {% endfor %}
+        </div>
+      {% endif %}
+    </div>
+  {% endif %}
+{% else %}
+  {% with empty_title="暂无硬件采样数据",
+          empty_hint="需要在节点上以 root 运行 npu-smi 采集（T1 每 5 s / T2 每 10–15 s / T3 每 5–15 min 轮转）。采不到的字段显示 —，绝不用 0 冒充。" %}
+    {% include "partials/empty.html" %}
+  {% endwith %}
+{% endif %}

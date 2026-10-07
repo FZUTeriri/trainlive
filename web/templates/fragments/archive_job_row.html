@@ -1,0 +1,39 @@
+{# 单个归档作业行（/models 作业进度 + HTMX 轮询 /fragments/archive/jobs/{id}） #}
+{% if job %}
+  <tr class="jobrow" data-job-id="{{ job.job_id }}" data-state="{{ job.state }}">
+    <td>
+      <div>{{ job.asset_name | dash }}</div>
+      <div class="muted small mono">{{ job.job_id }}</div>
+    </td>
+    <td><span class="pill arch-{{ job.state }}">{{ job.state_label }}</span></td>
+    <td>
+      <div class="bar bar-sm"><i style="width: {{ '%.1f' % (job.pct or 0) }}%"></i></div>
+      <div class="num small">
+        {{ job.bytes_done | fmt_bytes }} / {{ job.bytes_total | fmt_bytes }}
+        （{{ job.pct | fmt_pct }}）
+      </div>
+    </td>
+    <td class="num">{{ job.rate_bps | fmt_bytes }}/s</td>
+    <td class="num">{{ job.eta_s | fmt_duration }}</td>
+    <td class="num">{{ job.files_done | fmt_int }} / {{ job.files_total | fmt_int }}</td>
+    <td>
+      {% if job.error %}<span class="badge badge-bad" title="{{ job.error }}">失败</span>
+      {% elif job.state == 'archived' %}<span class="badge badge-ok">已校验</span>
+      {% elif job.state in ('queued', 'leased') %}<span class="muted small">等待节点领取</span>
+      {% else %}<span class="muted small">{{ job.current_file | mid_path(18, 22) if job.current_file else '—' }}</span>{% endif %}
+    </td>
+    <td class="nowrap">
+      {% if job.state in ('queued', 'leased', 'running', 'verifying') %}
+        <button class="btn btn-xs btn-ghost" type="button" data-tl-job-cancel="{{ job.job_id }}">取消</button>
+      {% elif job.state in ('failed', 'canceled') %}
+        <button class="btn btn-xs" type="button" data-tl-job-retry="{{ job.job_id }}">重试</button>
+      {% endif %}
+    </td>
+  </tr>
+  {% if job.log_tail %}
+    <tr class="joblog"><td colspan="8"><pre class="logtail">{% for line in job.log_tail %}{{ line }}
+{% endfor %}</pre></td></tr>
+  {% endif %}
+{% else %}
+  <tr><td colspan="8" class="muted">作业不存在或已被清理。</td></tr>
+{% endif %}

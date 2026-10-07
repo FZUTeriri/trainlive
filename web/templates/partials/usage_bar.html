@@ -1,0 +1,14 @@
+{# 顶栏：归档容量水位（docs/02 §5.6：70% 黄 / 85% 红） #}
+{% set usage = archive_usage %}
+{% if usage and usage.available %}
+  <a class="usage" href="/models" title="{{ usage.path or '归档根目录' }} · 已用 {{ usage.used_bytes | fmt_bytes }} / {{ usage.total_bytes | fmt_bytes }}">
+    <span class="usage-label">归档容量</span>
+    <span class="usage-bar {{ usage.level }}"><i style="width: {{ '%.1f' % (usage.pct or 0) }}%"></i></span>
+    <span class="usage-num num">{{ usage.pct | fmt_pct }} <span class="muted">/ 余 {{ usage.free_bytes | fmt_bytes }}</span></span>
+  </a>
+{% else %}
+  <span class="usage unknown" title="服务端未提供容量数据（store.get_stats 无容量字段），不显示猜测值">
+    <span class="usage-label">归档容量</span>
+    <span class="muted">—</span>
+  </span>
+{% endif %}

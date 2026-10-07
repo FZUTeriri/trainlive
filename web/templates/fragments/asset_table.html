@@ -1,0 +1,76 @@
+{# 产物（模型/checkpoint/日志/配置）表格 + 归档状态 + 一键存档 #}
+{% if assets %}
+  <div class="tablewrap">
+    <table class="tbl">
+      <thead>
+        <tr>
+          <th>类型</th><th>名称</th><th>step</th><th>源路径</th><th>大小</th><th>文件数</th>
+          <th>创建时间</th><th>归档状态</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for asset in assets %}
+          <tr data-asset-id="{{ asset.asset_id }}">
+            <td><span class="badge">{{ asset.kind }}</span></td>
+            <td>
+              <div>{{ asset.name }}</div>
+              {% if asset.model_family %}<div class="muted small">{{ asset.model_family }}</div>{% endif %}
+              {# F13：归档前必须确认"真的写完了"（latest_checkpointed_iteration ≥ N 且分片齐全） #}
+              {% if asset.incomplete %}
+                <div class="badge badge-bad" title="{{ asset.incomplete_reason or '分片/metadata 不齐全' }}">未写完 · 不可归档</div>
+              {% elif asset.complete %}
+                <div class="muted small" title="判据：latest_checkpointed_iteration={{ asset.checkpointed_iteration | dash }}，分片 {{ asset.shard_count | fmt_int }}">
+                  ✔ 已写完{% if asset.shard_count %}（{{ asset.shard_count | fmt_int }} 分片）{% endif %}
+                </div>
+              {% elif asset.kind and asset.kind.startswith('checkpoint') %}
+                <div class="muted small" title="客户端未上报 completeness 判据 —— 归档前请人工确认">完成判据未知</div>
+              {% endif %}
+            </td>
+            <td class="num">{{ asset.step | fmt_int }}</td>
+            <td>
+              <div class="mono small path" title="{{ asset.path | dash }}">{{ asset.path | mid_path(26, 30) }}</div>
+              <button class="btn btn-xs btn-ghost" type="button" data-tl-copy="{{ asset.path | dash }}">复制路径</button>
+              {% if asset.manifest_sha256 %}
+                <div class="muted small">清单指纹 <span class="mono">{{ asset.manifest_sha256 | short_hash(12) }}</span></div>
+              {% endif %}
+            </td>
+            <td class="num">{{ asset.size_bytes | fmt_bytes }}</td>
+            <td class="num">{{ asset.file_count | fmt_int }}</td>
+            <td class="num">{{ asset.created_at_unix_ms | ts_tag }}</td>
+            <td>
+              <span class="pill arch-{{ asset.archive_state }}">{{ asset.archive_state_label }}</span>
+              {% if asset.target_path %}
+                <div class="muted small mono path" title="{{ asset.target_path }}">{{ asset.target_path | mid_path(20, 24) }}</div>
+              {% endif %}
+            </td>
+            <td class="nowrap">
+              {% if asset.archive_state in ('queued', 'leased', 'running', 'verifying') %}
+                <span class="muted small">进行中…</span>
+              {% elif asset.archive_state == 'archived' %}
+                <span class="muted small">已归档</span>
+              {% else %}
+                <button class="btn btn-xs"
+                        type="button"
+                        data-tl-archive
+                        data-asset-id="{{ asset.asset_id }}"
+                        data-asset-name="{{ asset.name }}"
+                        data-run-name="{{ run.run_name if run else (asset.run_name or '') }}"
+                        data-size="{{ asset.size_bytes | fmt_bytes }}"
+                        data-path="{{ asset.path | dash }}">一键存档</button>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="muted small">
+    归档采用内容寻址（硬链接与重复内容只传一次），默认<strong>不删除</strong>源目录；
+    "删除源"需要二次确认并输入 run 名（F5/F6）。
+  </p>
+{% else %}
+  {% with empty_title="还没有登记产物",
+          empty_hint="checkpoint 落盘后，客户端会登记 asset（路径 / 大小 / 文件数 / 清单指纹）。归档前请确认源目录仍然是唯一副本。" %}
+    {% include "partials/empty.html" %}
+  {% endwith %}
+{% endif %}

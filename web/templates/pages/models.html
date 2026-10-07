@@ -1,0 +1,148 @@
+{% extends "layout/base.html" %}
+
+{% block content %}
+<section class="sec">
+  <div class="sec-head">
+    <h2>模型 / 产物归档</h2>
+    <span class="muted small">内容寻址去重 · 默认不删源目录 · 删除源需二次确认（F5/F6）</span>
+  </div>
+
+  {# ---------- 容量水位 ---------- #}
+  <div class="kpis kpis-4">
+    <div class="kpi">
+      <div class="kpi-label">归档根目录</div>
+      <div class="kpi-value kpi-value-text mono small">{{ archive_usage.path | dash }}</div>
+      <div class="kpi-sub muted">配额 {{ archive_usage.quota_bytes | fmt_bytes }}
+        {% if archive_usage.quota_bytes is none %}（未上报）{% endif %}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">已用 / 总量</div>
+      <div class="kpi-value num">
+        {% if archive_usage.available %}{{ archive_usage.pct | fmt_pct }}{% else %}—{% endif %}
+      </div>
+      <div class="kpi-sub muted">
+        {% if archive_usage.available %}
+          {{ archive_usage.used_bytes | fmt_bytes }} / {{ archive_usage.total_bytes | fmt_bytes }}
+        {% else %}服务端未提供容量数据{% endif %}
+      </div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">剩余空间</div>
+      <div class="kpi-value num">{{ archive_usage.free_bytes | fmt_bytes }}</div>
+      <div class="kpi-sub muted">低于 20% 余量时归档入队会被 409 拒绝（容量闸门）</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">作业队列</div>
+      <div class="kpi-value num">{{ pending_jobs | length }}</div>
+      <div class="kpi-sub muted">已归档资产 {{ archived_bytes | fmt_bytes }}</div>
+    </div>
+  </div>
+
+  {% if archive_usage.available and archive_usage.level != 'ok' %}
+    <div class="banner banner-{{ 'bad' if archive_usage.level == 'bad' else 'warn' }}">
+      归档容量水位 {{ archive_usage.pct | fmt_pct }}（阈值 70% 黄 / 85% 红）——
+      建议清理 <code>keep=false</code> 的旧 checkpoint，或更换归档根目录。
+    </div>
+  {% endif %}
+
+  {# ---------- 过滤器 ---------- #}
+  <form class="filters" method="get" action="/models">
+    <label>项目 <input type="text" name="project" value="{{ filters.project or '' }}" placeholder="qwen3.6-35b-verify"></label>
+    <label>类型
+      <select name="kind">
+        <option value="">全部</option>
+        {% for k in ['checkpoint.dcp','checkpoint.hf','checkpoint.ptr','log.train','config.yaml','script.sh','eval.report'] %}
+          <option value="{{ k }}" {% if filters.kind == k %}selected{% endif %}>{{ k }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>归档状态
+      <select name="archive_state">
+        <option value="">全部</option>
+        {% for key, label in ARCHIVE_STATE_LABELS.items() %}
+          <option value="{{ key }}" {% if filters.archive_state == key %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button class="btn" type="submit">筛选</button>
+    <a class="btn btn-ghost" href="/models">重置</a>
+  </form>
+
+  {# ---------- 归档作业 ---------- #}
+  {% if archive_jobs %}
+    <h3 class="h3">归档作业</h3>
+    <div class="tablewrap" id="tl-jobs" data-tl-jobs>
+      <table class="tbl">
+        <thead>
+          <tr><th>资产</th><th>状态</th><th>进度</th><th>速率</th><th>ETA</th><th>文件</th><th>结果</th><th>操作</th></tr>
+        </thead>
+        <tbody>
+          {% for job in archive_jobs %}{% include "fragments/archive_job_row.html" with context %}{% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% endif %}
+
+  {# ---------- 资产列表 ---------- #}
+  {% if assets %}
+    {% for family, items in families.items() %}
+      <h3 class="h3">{{ family }}
+        <span class="muted small">{{ items | length }} 项 · 合计 {{ items | map(attribute='size_bytes') | select('number') | sum | fmt_bytes }}</span>
+      </h3>
+      <div class="tablewrap">
+        <table class="tbl">
+          <thead>
+            <tr><th>run · 里程碑</th><th>类型</th><th>源路径</th><th>大小</th><th>文件数</th><th>清单指纹</th><th>创建时间</th><th>归档</th><th>操作</th></tr>
+          </thead>
+          <tbody>
+            {% for asset in items %}
+              <tr data-asset-id="{{ asset.asset_id }}">
+                <td>
+                  {% if asset.run_id %}<a href="/runs/{{ asset.run_id }}">{{ asset.run_name or asset.run_id }}</a>
+                  {% else %}<span class="muted">{{ asset.run_name | dash }}</span>{% endif %}
+                  <div class="muted small">step {{ asset.step | fmt_int }} · {{ asset.name }}</div>
+                </td>
+                <td><span class="badge">{{ asset.kind }}</span></td>
+                <td>
+                  <div class="mono small path" title="{{ asset.path | dash }}">{{ asset.path | mid_path(24, 28) }}</div>
+                  <button class="btn btn-xs btn-ghost" type="button" data-tl-copy="{{ asset.path | dash }}">复制路径</button>
+                </td>
+                <td class="num">{{ asset.size_bytes | fmt_bytes }}</td>
+                <td class="num">{{ asset.file_count | fmt_int }}</td>
+                <td class="mono small" title="{{ asset.manifest_sha256 | dash }}">{{ asset.manifest_sha256 | short_hash(12) }}</td>
+                <td class="num">{{ asset.created_at_unix_ms | ts_tag }}</td>
+                <td>
+                  <span class="pill arch-{{ asset.archive_state }}">{{ asset.archive_state_label }}</span>
+                  {% if asset.target_path %}
+                    <div class="muted small mono path" title="{{ asset.target_path }}">{{ asset.target_path | mid_path(18, 22) }}</div>
+                  {% endif %}
+                </td>
+                <td class="nowrap">
+                  {% if asset.archive_state in ('queued', 'leased', 'running', 'verifying') %}
+                    <span class="muted small">进行中…</span>
+                  {% elif asset.archive_state == 'archived' %}
+                    <span class="muted small">已归档</span>
+                  {% else %}
+                    <button class="btn btn-xs" type="button" data-tl-archive
+                            data-asset-id="{{ asset.asset_id }}"
+                            data-asset-name="{{ asset.name }}"
+                            data-run-name="{{ asset.run_name or '' }}"
+                            data-size="{{ asset.size_bytes | fmt_bytes }}"
+                            data-path="{{ asset.path | dash }}">一键存档</button>
+                  {% endif %}
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endfor %}
+  {% else %}
+    {% with empty_title="还没有可归档的产物",
+            empty_hint="训练侧 checkpoint 落盘后会自动登记（artifact 路径 + 大小 + 文件数 + 清单指纹）。也可用 CLI 登记：" ,
+            empty_cmd="tlive-archive --asset <asset_id> --target /share/users/liangzhu/trainlive-archive/artifacts" %}
+      {% include "partials/empty.html" %}
+    {% endwith %}
+  {% endif %}
+</section>
+{% endblock %}

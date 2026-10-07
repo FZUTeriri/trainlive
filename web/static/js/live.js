@@ -1,0 +1,301 @@
+/*!
+ * trainlive · 实时增量轮询
+ *
+ * 契约 §4：详情页与硬件页每 **2 s** 轮询 `GET /api/v1/runs/{id}/incremental?since_seq=N`，
+ * 只更新变化部分 —— 不整页刷新、不重画闪烁：
+ *   1. 曲线：TLMetricStore 只追加新点 → TLChart.setOption(merge) 更新；
+ *   2. 事件 / 产物：命中新记录时才 htmx.ajax 拉片段（局部替换）；
+ *   3. 头部数字/进度条：直接改 textContent / style。
+ * 另外：页面隐藏时降频到 30 s；失败指数退避到 30 s，并在页面上标注"实时连接不稳定"。
+ */
+(function () {
+  'use strict';
+
+  var POLL_MS = 2000;
+  var HIDDEN_MS = 30000;
+  var MAX_BACKOFF_MS = 30000;
+  var FETCH_TIMEOUT_MS = 8000;
+
+  var stores = Object.create(null);
+  var timers = Object.create(null);
+  var backoff = Object.create(null);
+  var hwMetric = 'util_pct';
+
+  function readJson(id) {
+    var el = document.getElementById(id);
+    if (!el) return null;
+    try {
+      return JSON.parse(el.textContent);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function fetchJson(url) {
+    var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, FETCH_TIMEOUT_MS) : null;
+    return fetch(url, {
+      headers: { Accept: 'application/json' },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: controller ? controller.signal : undefined
+    }).then(function (res) {
+      if (timer) clearTimeout(timer);
+      return res.json().then(function (body) {
+        return { ok: res.ok, status: res.status, body: body };
+      });
+    }).catch(function (err) {
+      if (timer) clearTimeout(timer);
+      throw err;
+    });
+  }
+
+  function setFlag(ok, text) {
+    var flag = document.querySelector('[data-tl-live-flag]');
+    if (!flag) return;
+    flag.classList.toggle('live-bad', !ok);
+    var dot = flag.querySelector('.dot-sm');
+    if (dot) dot.className = 'dot-sm ' + (ok ? 'hl-green' : 'hl-red');
+    if (text) flag.title = text;
+    var label = flag.querySelector('.live-text');
+    if (label) label.textContent = ok ? '实时' : '实时连接不稳定';
+  }
+
+  function setText(selector, text) {
+    var el = document.querySelector(selector);
+    if (el) el.textContent = text;
+  }
+
+  function fmtNum(value, digits) {
+    if (value === null || value === undefined || !isFinite(value)) return '—';
+    var abs = Math.abs(value);
+    if (abs === 0) return '0';
+    if (abs >= 1000000) return Math.round(value).toLocaleString('en-US');
+    if (abs >= 1000) return value.toFixed(1);
+    if (abs < 0.001) return value.toExponential(2);
+    return value.toFixed(digits === undefined ? 4 : digits);
+  }
+
+  function fmtDuration(seconds) {
+    if (seconds === null || seconds === undefined || !isFinite(seconds)) return '—';
+    var total = Math.max(0, Math.round(seconds));
+    var days = Math.floor(total / 86400);
+    var hours = Math.floor((total % 86400) / 3600);
+    var minutes = Math.floor((total % 3600) / 60);
+    if (days) return days + 'd ' + hours + 'h ' + minutes + 'm';
+    if (hours) return hours + 'h ' + minutes + 'm';
+    if (minutes) return minutes + 'm ' + (total % 60) + 's';
+    return (total % 60) + 's';
+  }
+
+  function htmxRefresh(url, target) {
+    if (!window.htmx || !document.querySelector(target)) return;
+    window.htmx.ajax('GET', url, { target: target, swap: 'innerHTML' });
+  }
+
+  /** 用增量里的 latest 逐卡数据就地更新矩阵（同 step 覆盖，不重排 DOM）。 */
+  function updateMatrix(latest) {
+    if (!latest || !latest.nodes) return;
+    latest.nodes.forEach(function (node) {
+      node.cards.forEach(function (card) {
+        var cell = document.querySelector('.cardcell[data-card-id="' + card.card_id + '"]');
+        if (!cell) return;
+        var util = cell.querySelector('.cc-util');
+        if (util) util.textContent = card.util_pct === null || card.util_pct === undefined ? '—' : Math.round(card.util_pct) + '%';
+        cell.classList.remove('cc-good', 'cc-mid', 'cc-low', 'cc-warn', 'cc-bad', 'cc-none');
+        cell.classList.add(card.cell_class || 'cc-none');
+      });
+    });
+  }
+
+  function applyRunPayload(host, payload, store) {
+    var result = store.ingest(payload);
+
+    if (result.added || result.replaced) {
+      document.querySelectorAll('.chart[data-tl-chart]').forEach(function (el) {
+        var wanted = (el.getAttribute('data-tl-series') || '').split(',').map(function (s) { return s.trim(); });
+        var records = (payload.metrics || []).filter(function (r) {
+          return wanted.indexOf(r.metric) >= 0;
+        });
+        if (records.length) window.TLChart.append(el.id, records);
+      });
+    }
+
+    var run = payload.run || {};
+    if (run.status) {
+      var pill = document.querySelector('[data-tl-status]');
+      if (pill) {
+        pill.textContent = run.status_label || run.status;
+        pill.className = 'pill ' + (run.status_class || 'st-unknown');
+      }
+    }
+    if (run.last_step !== null && run.last_step !== undefined) {
+      setText('[data-tl-last-step]', Number(run.last_step).toLocaleString('en-US'));
+    }
+    if (run.total_steps !== null && run.total_steps !== undefined) {
+      setText('[data-tl-total-steps]', Number(run.total_steps).toLocaleString('en-US'));
+    }
+    var bar = document.querySelector('[data-tl-progressbar] i');
+    if (bar && run.last_step && run.total_steps) {
+      bar.style.width = Math.max(0, Math.min(100, (100 * run.last_step) / run.total_steps)).toFixed(1) + '%';
+    }
+    var lossValue = store.lastValue('train/loss');
+    if (lossValue !== null) setText('[data-tl-kpi="loss"]', fmtNum(lossValue, 4));
+    var lrValue = store.lastValue('train/lr');
+    if (lrValue !== null) setText('[data-tl-kpi="lr"]', fmtNum(lrValue, 4));
+
+    if (payload.events && payload.events.length) {
+      htmxRefresh(host.getAttribute('data-events-url'), '#tl-events');
+    }
+    if (payload.assets && payload.assets.length) {
+      htmxRefresh(host.getAttribute('data-assets-url'), '#tl-assets');
+    }
+    if (payload.hw_latest) updateMatrix(payload.hw_latest);
+  }
+
+  function scheduleTick(name, tick, immediate) {
+    if (timers[name]) clearTimeout(timers[name]);
+    var delay = immediate ? 0 : (document.hidden ? HIDDEN_MS : POLL_MS + backoff[name]);
+    timers[name] = setTimeout(tick, delay);
+  }
+
+  function makeTick(name, host, doTick) {
+    return function tick() {
+      doTick().then(function () {
+        backoff[name] = 0;
+        setFlag(true, '每 2 s 增量轮询（页面隐藏时 30 s）');
+      }).catch(function () {
+        backoff[name] = Math.min(MAX_BACKOFF_MS, backoff[name] ? backoff[name] * 2 : 1000);
+        setFlag(false, '实时轮询失败，正在退避重试（最长 30 s）。曲线仍显示最后一次成功的数据。');
+      }).then(function () {
+        scheduleTick(name, tick, false);
+      });
+    };
+  }
+
+  function startRunLive() {
+    var host = document.querySelector('[data-tl-live="run"]');
+    if (!host) return;
+    var runId = host.getAttribute('data-run-id');
+    var init = readJson('tl-metrics-init');
+    var store = new window.TLMetricStore.MetricStore({ sinceSeq: Number(host.getAttribute('data-since-seq') || 0) });
+    if (init) store.loadInitial(init.metrics || init);
+    stores[runId] = store;
+
+    host.setAttribute('data-events-url', (host.getAttribute('data-frag-base') || document.body.getAttribute('data-frag-base')) + '/runs/' + runId + '/events?limit=200');
+    host.setAttribute('data-assets-url', (document.body.getAttribute('data-frag-base') || '/fragments') + '/runs/' + runId + '/assets');
+
+    var primary = host.getAttribute('data-incremental-url');
+    var fallback = host.getAttribute('data-incremental-fallback');
+    var module = window.TLMetricStore;
+
+    // 首屏初始化三个图表（只 init 一次；之后一律 append）
+    ['tl-chart-loss', 'tl-chart-lr', 'tl-chart-grad'].forEach(function (elId) {
+      var el = document.getElementById(elId);
+      if (!el) return;
+      var wanted = (el.getAttribute('data-tl-series') || '').split(',').map(function (s) { return s.trim(); });
+      var series = [];
+      wanted.forEach(function (metric) {
+        var stream = metric.indexOf('val/') === 0 ? 'val' : 'train';
+        if (!store.has(metric, stream)) return; // val 无数据 ⇒ 不创建系列（不画 0/空线）
+        series.push({ metric: metric, label: metric, points: store.get(metric, stream).points });
+      });
+      window.TLChart.mount(elId, { series: series, maxPoints: 4000, name: elId });
+    });
+
+    var doTick = function () {
+      var url = module.incrementalUrl(primary, runId, store.lastSeq, 2000);
+      return fetchJson(url).then(function (res) {
+        if (!res.ok && (res.status === 404 || res.status === 405) && fallback) {
+          return fetchJson(module.incrementalUrl(fallback, runId, store.lastSeq, 2000)).then(function (fb) {
+            if (!fb.ok) throw new Error('incremental ' + fb.status);
+            applyRunPayload(host, fb.body, store);
+            return true;
+          });
+        }
+        if (!res.ok) throw new Error('incremental ' + res.status);
+        applyRunPayload(host, res.body, store);
+        return true;
+      });
+    };
+    var tick = makeTick('run', host, doTick);
+    activeTicks.run = tick;
+    scheduleTick('run', tick, true);
+  }
+
+  function startHwLive() {
+    var host = document.querySelector('[data-tl-live="hw"]');
+    if (!host) return;
+    var runId = host.getAttribute('data-run-id');
+    if (!runId) return;
+    var init = readJson('tl-hw-series-init');
+    var primary = host.getAttribute('data-incremental-url');
+    var fallback = host.getAttribute('data-incremental-fallback');
+    var module = window.TLMetricStore;
+
+    if (init) window.TLChart.mountHw('tl-chart-hw', init, hwMetric);
+    document.querySelectorAll('[data-tl-hw-metric]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        hwMetric = btn.getAttribute('data-tl-hw-metric');
+        var fresh = readJson('tl-hw-series-init');
+        if (fresh) window.TLChart.mountHw('tl-chart-hw', fresh, hwMetric);
+        document.querySelectorAll('[data-tl-hw-metric]').forEach(function (other) {
+          other.className = other === btn ? 'btn btn-xs' : 'btn btn-xs btn-ghost';
+        });
+      });
+    });
+
+    var doTick = function () {
+      var url = module.incrementalUrl(primary, runId, Number(host.getAttribute('data-since-seq') || 0), 200);
+      return fetchJson(host.getAttribute('data-incremental-fallback') ? url : url).then(function (res) {
+        var run = function (body) {
+          if (body && body.hw_latest && body.hw_latest.nodes && body.hw_latest.nodes.length) {
+            window.TLChart.appendHwSample('tl-chart-hw', body.hw_latest.nodes[0], hwMetric);
+          }
+          if (body && body.next_seq !== undefined) host.setAttribute('data-since-seq', body.next_seq);
+        };
+        if (!res.ok && (res.status === 404 || res.status === 405) && fallback) {
+          return fetchJson(module.incrementalUrl(fallback, runId, Number(host.getAttribute('data-since-seq') || 0), 200)).then(function (fb) {
+            if (!fb.ok) throw new Error('incremental ' + fb.status);
+            run(fb.body);
+          });
+        }
+        if (!res.ok) throw new Error('incremental ' + res.status);
+        run(res.body);
+      });
+    };
+    var tick = makeTick('hw', host, doTick);
+    activeTicks.hw = tick;
+    scheduleTick('hw', tick, true);
+  }
+
+  function onVisibleChange() {
+    if (!document.hidden) {
+      Object.keys(timers).forEach(function (name) { if (timers[name]) clearTimeout(timers[name]); });
+      // 回到前台立即刷新一次
+      Object.keys(activeTicks).forEach(function (name) { scheduleTick(name, activeTicks[name], true); });
+    }
+  }
+
+  var activeTicks = Object.create(null);
+
+  function boot() {
+    startRunLive();
+    startHwLive();
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) {
+        Object.keys(timers).forEach(function (name) { if (timers[name]) clearTimeout(timers[name]); });
+      } else {
+        onVisibleChange();
+      }
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+
+  window.TLLive = { stores: stores, fmtDuration: fmtDuration, fmtNum: fmtNum };
+})();

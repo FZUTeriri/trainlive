@@ -1,0 +1,346 @@
+{% extends "layout/base.html" %}
+
+{% block content %}
+{% if not run %}
+  {% with empty_title="Run 不存在",
+          empty_hint="该 run_id 在库中没有记录（可能已被删除，或链接有误）。回到训练列表重新选择。",
+          empty_cmd="GET " ~ api_base ~ "/runs/" ~ run_id %}
+    {% include "partials/empty.html" %}
+  {% endwith %}
+{% else %}
+
+{# ============ 1. 头部 ============ #}
+<section class="runhead" data-tl-live="run" data-run-id="{{ run.run_id }}" data-since-seq="{{ since_seq }}"
+         data-incremental-url="{{ api_base }}/runs/{{ run.run_id }}/incremental"
+         data-incremental-fallback="{{ frag_base }}/runs/{{ run.run_id }}/incremental">
+  <div class="runhead-main">
+    <div class="runhead-title">
+      <span class="pill {{ run.status_class }}" data-tl-status>{{ run.status_label }}</span>
+      <h1>{{ run.run_name }}</h1>
+      <span class="muted">· {{ run.project }}</span>
+    </div>
+    <div class="runhead-sub muted small">
+      <span class="mono" data-tl-copy="{{ run.run_id }}">{{ run.run_id }}</span>
+      {% if run.client_run_id %}<span class="mono">client_run_id={{ run.client_run_id }}</span>{% endif %}
+      {% if run.config_sha256 %}<span>配置指纹 <span class="mono">{{ run.config_sha256 | short_hash(12) }}</span></span>{% endif %}
+    </div>
+    <div class="runhead-actions">
+      <a class="btn btn-ghost" href="/hardware?node={{ run.nodes[0].node_id if run.nodes else '' }}">硬件监控</a>
+      <a class="btn btn-ghost" href="#assets">产物与归档</a>
+      <span class="live-flag" data-tl-live-flag title="每 2 s 增量轮询；页面隐藏时降频到 30 s">
+        <span class="dot-sm hl-green"></span>实时
+      </span>
+    </div>
+  </div>
+
+  {% set loss_series = metrics.streams.get('train', []) | selectattr('metric', 'equalto', 'train/loss') | list %}
+  {% set lr_series = metrics.streams.get('train', []) | selectattr('metric', 'equalto', 'train/lr') | list %}
+  {% set val_series = metrics.streams.get('val', []) | list %}
+
+  {# ============ 2. 关键指标 ============ #}
+  <div class="kpis kpis-5">
+    <div class="kpi">
+      <div class="kpi-label">当前 train/loss</div>
+      <div class="kpi-value num" data-tl-kpi="loss">
+        {{ (loss_series[0].last_value if loss_series else none) | fmt_num(4) }}
+      </div>
+      <div class="kpi-sub muted">step {{ run.last_step | fmt_int if run.last_step is not none else '—' }}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">{% if val_series %}最新 val/loss{% else %}验证 loss{% endif %}</div>
+      {% if val_series %}
+        <div class="kpi-value num">{{ val_series[0].last_value | fmt_num(4) }}</div>
+        <div class="kpi-sub muted">
+          {{ val_series[0].count }} 个验证点
+          {% if run.best_val_loss is not none %}· 最优 {{ run.best_val_loss | fmt_num(4) }}{% endif %}
+        </div>
+      {% else %}
+        <div class="kpi-value muted kpi-value-text">{{ val_state.title }}</div>
+        <div class="kpi-sub muted">
+          {% if val_state.kind == 'disabled' %}
+            val_interval={{ run.val_interval | fmt_num(0) }}（配置关闭）—— 不画 0、不画空线
+          {% elif val_state.kind == 'enabled_no_data' %}
+            已启用验证，还没到第一个验证 step
+          {% else %}
+            服务端未提供 val_interval，无法判断是否启用验证
+          {% endif %}
+        </div>
+      {% endif %}
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">学习率 lr</div>
+      <div class="kpi-value num" data-tl-kpi="lr">
+        {{ (lr_series[0].last_value if lr_series else none) | fmt_num(4) }}
+      </div>
+      <div class="kpi-sub muted">最新一步</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">平均卡利用率</div>
+      <div class="kpi-value num">
+        {% if hw_latest.nodes and hw_latest.nodes[0].avg_util_pct is not none %}
+          {{ hw_latest.nodes[0].avg_util_pct | fmt_pct }}
+        {% else %}—{% endif %}
+      </div>
+      <div class="kpi-sub muted">
+        {% if hw_latest.age_s is not none %}采样于 {{ hw_latest.age_s | fmt_ago }}{% else %}无硬件采样{% endif %}
+      </div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">采集健康</div>
+      <div class="kpi-value kpi-value-text">
+        <span class="dot-sm hl-{{ run.health.level }}"></span>
+        <span>{{ run.health.label }}</span>
+      </div>
+      <div class="kpi-sub muted">缺口 {{ run.health.missing_total | fmt_int }} 点 · 丢弃 {{ run.health.lost | fmt_int }}</div>
+    </div>
+  </div>
+
+  {# ============ 3. 进度 ============ #}
+  <div class="progress-row">
+    <div class="bar bar-lg" data-tl-progressbar>
+      {% if run.progress_pct is not none %}<i style="width: {{ '%.1f' % run.progress_pct }}%"></i>{% endif %}
+    </div>
+    <div class="progress-meta">
+      <span class="num">
+        step <b data-tl-last-step>{% if run.last_step is not none %}{{ run.last_step | fmt_int }}{% else %}—{% endif %}</b>
+        / <span data-tl-total-steps>{% if run.total_steps is not none %}{{ run.total_steps | fmt_int }}{% else %}—{% endif %}</span>
+      </span>
+      <span class="muted">已运行 <span data-tl-elapsed data-started-ms="{{ run.started_at_unix_ms or '' }}">{{ run.duration_s | fmt_duration }}</span></span>
+      <span class="muted">ETA {{ run.eta_s | fmt_duration }}</span>
+      <span class="muted">{{ run.nodes_label }}</span>
+      <span class="muted">启动 {{ run.started_at_unix_ms | ts_tag }}</span>
+    </div>
+  </div>
+</section>
+
+{# ============ 4. 训练曲线 ============ #}
+<section class="sec" id="curves">
+  <div class="sec-head">
+    <h2>训练曲线</h2>
+    <span class="muted small">同一 step 轴 · 框选缩放（工具箱）· 可切对数轴 · 三图缩放联动</span>
+  </div>
+
+  {% if not metrics.series_count %}
+    {% with empty_title="还没有指标数据",
+            empty_hint="客户端上报第一批 metrics 后曲线会自动出现（每 2 s 增量刷新，只追加新点）。" %}
+      {% include "partials/empty.html" %}
+    {% endwith %}
+  {% else %}
+    {% if not metrics.val_available %}
+      <div class="banner banner-info" data-tl-val-missing data-tl-val-kind="{{ val_state.kind }}">
+        <strong>{{ val_state.title }}</strong> —— {{ val_state.text }}
+      </div>
+    {% endif %}
+
+    {% if hw_series.gaps %}
+      <div class="banner banner-warn">
+        <strong>硬件采样存在 {{ hw_series.gaps | length }} 处缺口</strong> ——
+        图上以竖带标出，缺口处曲线断开（不做插值）：
+        {% for gap in hw_series.gaps[:3] %}
+          <span class="gapchip">{{ gap.from_ts_unix_ms | ts_tag }} → {{ gap.to_ts_unix_ms | ts_tag }}
+            （缺 {{ gap.missing_samples | fmt_int }} 点）</span>
+        {% endfor %}
+      </div>
+    {% endif %}
+
+    <div class="charts">
+      <div class="chartbox">
+        <header>
+          <span>loss（train{% if metrics.val_available %} / val{% endif %}）</span>
+          <span class="chartctl">
+            <button class="btn btn-xs" type="button" data-tl-log-toggle="loss" title="切换 Y 轴线性/对数">对数轴</button>
+            <button class="btn btn-xs btn-ghost" type="button" data-tl-chart-reset="loss">重置缩放</button>
+          </span>
+        </header>
+        <div class="chart" id="tl-chart-loss" data-tl-chart="loss" data-tl-series="train/loss,val/loss"></div>
+      </div>
+      <div class="chartbox">
+        <header>
+          <span>学习率 lr</span>
+          <span class="chartctl">
+            <button class="btn btn-xs" type="button" data-tl-log-toggle="lr">对数轴</button>
+            <button class="btn btn-xs btn-ghost" type="button" data-tl-chart-reset="lr">重置缩放</button>
+          </span>
+        </header>
+        <div class="chart" id="tl-chart-lr" data-tl-chart="lr" data-tl-series="train/lr"></div>
+      </div>
+      <div class="chartbox">
+        <header>
+          <span>梯度范数 grad_norm</span>
+          <span class="chartctl">
+            <button class="btn btn-xs" type="button" data-tl-log-toggle="grad_norm">对数轴</button>
+            <button class="btn btn-xs btn-ghost" type="button" data-tl-chart-reset="grad_norm">重置缩放</button>
+          </span>
+        </header>
+        <div class="chart" id="tl-chart-grad" data-tl-chart="grad_norm" data-tl-series="train/grad_norm"></div>
+      </div>
+    </div>
+
+    {% if metrics.decimation %}
+      <p class="muted small">
+        服务端降采样：{{ metrics.decimation.mode | default('—') }}，
+        每桶 {{ metrics.decimation.bucket | default('—') }} 点，返回
+        {{ metrics.decimation.returned | fmt_int }} / 共 {{ metrics.decimation.total | fmt_int }} 点
+        （min/max 分桶保留尖峰，不用均值抹平）。
+      </p>
+    {% endif %}
+  {% endif %}
+
+  {# 初始数据：JSON 走 <script type="application/json">，Jinja tojson 会转义 </script>，且前端只 JSON.parse，绝不 innerHTML #}
+  <script type="application/json" id="tl-metrics-init">{{ metrics | tojson }}</script>
+</section>
+
+{# ============ 5. 硬件快照 ============ #}
+<section class="sec" id="hardware">
+  <div class="sec-head">
+    <h2>硬件快照</h2>
+    <span class="muted small">逐卡最新采样 · 卡数按实际数据渲染（不假设 8 卡）· 三级通道的新鲜度分开显示（F3 v1.1）</span>
+    <a class="btn btn-ghost" href="/hardware{% if run.nodes %}?node={{ run.nodes[0].node_id }}{% endif %}">完整硬件监控 →</a>
+  </div>
+  {% if hw_latest.has_data %}
+    {% include "fragments/hw_matrix.html" with context %}
+  {% else %}
+    {% with empty_title="暂无硬件采样",
+            empty_hint="NPU 采样需要节点侧以 root 运行 npu-smi（F3）。没有采样时字段显示为 —，不会用 0 冒充。" %}
+      {% include "partials/empty.html" %}
+    {% endwith %}
+  {% endif %}
+</section>
+
+{# ============ 6. 产物与归档 ============ #}
+<section class="sec" id="assets">
+  <div class="sec-head">
+    <h2>产物与归档</h2>
+    <span class="muted small">归档默认不删源目录；删除源需要二次确认并输入 run 名</span>
+  </div>
+  <div id="tl-assets"
+       hx-get="{{ frag_base }}/runs/{{ run.run_id }}/assets"
+       hx-trigger="every 10s"
+       hx-swap="innerHTML">
+    {% include "fragments/asset_table.html" with context %}
+  </div>
+</section>
+
+{# ============ 7. 事件时间线 ============ #}
+<section class="sec" id="events">
+  <div class="sec-head">
+    <h2>事件</h2>
+    <span class="muted small">checkpoint / 验证 / 异常 / 采集异常 —— 每 2 s 增量刷新</span>
+  </div>
+  <div id="tl-events"
+       hx-get="{{ frag_base }}/runs/{{ run.run_id }}/events?limit=200"
+       hx-trigger="every 10s"
+       hx-swap="innerHTML">
+    {% include "fragments/event_list.html" with context %}
+  </div>
+</section>
+
+{# ============ 8. 配置 ============ #}
+<section class="sec" id="config">
+  <div class="sec-head">
+    <h2>配置</h2>
+    {% if run.config_path %}
+      <span class="muted small mono" data-tl-copy="{{ run.config_path }}">{{ run.config_path | mid_path(28, 34) }}</span>
+    {% endif %}
+  </div>
+
+  <div class="cols">
+    <div>
+      <h3 class="h3">关键超参</h3>
+      {% if run.key_params %}
+        <table class="tbl tbl-tight">
+          <tbody>
+            {% for key, value in run.key_params.items() %}
+              <tr><th>{{ key }}</th><td class="num">{{ value | dash }}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% else %}
+        <p class="muted">服务端未提供 <code>config.key_params</code>（抽不到就置 null，不猜）。</p>
+      {% endif %}
+
+      {% if run.launcher.command %}
+        <h3 class="h3">启动命令</h3>
+        <pre class="cmd">{{ run.launcher.command }}</pre>
+      {% endif %}
+      {% if run.launcher.log_path %}
+        <h3 class="h3">训练日志</h3>
+        <div class="mono small" data-tl-copy="{{ run.launcher.log_path }}">{{ run.launcher.log_path | mid_path(30, 40) }}</div>
+        <p class="muted small">v1 只展示路径（不做远程文件浏览）。</p>
+      {% endif %}
+    </div>
+    <div>
+      <h3 class="h3">训练 YAML 原文（只读）</h3>
+      {% if config_raw %}
+        <pre class="tl-viewer" data-tl-viewer data-lang="yaml">{{ config_raw }}</pre>
+        <p class="muted small">只读高亮查看器（CodeMirror 6，editable:false）；内容按文本转义渲染，不当作 HTML 解析。</p>
+      {% else %}
+        <p class="muted">服务端未返回配置原文（blob 缺失或尚未上报）。</p>
+      {% endif %}
+    </div>
+  </div>
+</section>
+
+{# ============ 9. 系统配置快照 ============ #}
+<section class="sec" id="system">
+  <div class="sec-head">
+    <h2>系统配置快照</h2>
+    <span class="muted small">驱动 / CANN / 型号 / 卡数 / 挂载 —— 用于解释"为什么快不起来"</span>
+  </div>
+  {% if system.available %}
+    {% for snap in system.nodes %}
+      <div class="snap">
+        <div class="snap-head">
+          <strong>{{ snap.node_id }}</strong>
+          <span class="muted small">{{ snap.host.hostname | dash }} · {{ snap.ts_unix_ms | ts_tag }}</span>
+          {% if snap.collection.warnings %}
+            <span class="badge badge-warn">采集告警 {{ snap.collection.warnings | length }}</span>
+          {% endif %}
+        </div>
+        <table class="kv">
+          <tbody>
+            <tr><th>NPU</th><td>{{ snap.accelerator.model | dash }} × {{ snap.accelerator.count | fmt_int }}
+              {% if snap.accelerator.hbm_total_mb_per_card %}<span class="muted">（{{ snap.accelerator.hbm_total_mb_per_card | fmt_num(0) }} MB/卡）</span>{% endif %}</td></tr>
+            <tr><th>驱动 / 固件</th><td>{{ snap.software.driver_version | dash }} / {{ snap.software.firmware_version | dash }}</td></tr>
+            <tr><th>CANN</th><td>{{ snap.software.cann_version | dash }}</td></tr>
+            <tr><th>OS / 内核</th><td>{{ snap.host.os | dash }} · {{ snap.host.kernel | dash }} · {{ snap.host.arch | dash }}</td></tr>
+            <tr><th>CPU / 内存</th><td>{{ snap.host.cpu_model | dash }}{% if snap.host.cpu_cores %} × {{ snap.host.cpu_cores }}{% endif %}
+              · {{ snap.host.mem_total_mb | fmt_num(0) }} MB</td></tr>
+            <tr><th>Python / torch</th><td>{{ snap.software.python | dash }} / {{ snap.software.torch | dash }}
+              {% if snap.software.torch_npu %}+ torch_npu {{ snap.software.torch_npu }}{% endif %}</td></tr>
+            <tr><th>容器</th><td>{% if snap.host.containerized %}是（{{ snap.host.container_id_short | dash }}）{% else %}否{% endif %} · 时区 {{ snap.host.timezone | dash }}</td></tr>
+            <tr><th>挂载</th><td>
+              {% for m in snap.mounts %}
+                <div class="mono small">{{ m.path }}（{{ m.fstype | dash }}）余 {{ m.free_bytes | fmt_bytes }} / {{ m.size_bytes | fmt_bytes }}</div>
+              {% else %}<span class="muted">—</span>{% endfor %}
+            </td></tr>
+            <tr><th>网卡</th><td>
+              {% for n in snap.nics %}
+                <div class="mono small">{{ n.name }} {{ n.ipv4 | join(', ') }} · MTU {{ n.mtu | fmt_int }} · {{ n.role | dash }}</div>
+              {% else %}<span class="muted">—</span>{% endfor %}
+            </td></tr>
+            {% if snap.topology.cards_per_node %}
+              <tr><th>拓扑</th><td>{{ snap.topology.nodes | fmt_int }} 节点 × {{ snap.topology.cards_per_node | fmt_int }} 卡 ·
+                {{ snap.topology.parallel | tojson }}</td></tr>
+            {% endif %}
+          </tbody>
+        </table>
+        {% if snap.collection.warnings %}
+          <ul class="muted small">
+            {% for warning in snap.collection.warnings %}<li>{{ warning }}</li>{% endfor %}
+          </ul>
+        {% endif %}
+      </div>
+    {% endfor %}
+  {% else %}
+    {% with empty_title="暂无系统快照",
+            empty_hint="客户端在 run.register 时会同时上报一份 sys.snapshot（驱动/CANN/型号/卡数）。" %}
+      {% include "partials/empty.html" %}
+    {% endwith %}
+  {% endif %}
+</section>
+
+<script type="application/json" id="tl-hw-init">{{ hw_series | tojson }}</script>
+<script type="application/json" id="tl-run-init">{{ {'run_id': run.run_id, 'val_available': metrics.val_available, 'events_count': events | length, 'assets_count': assets | length, 'node_id': (run.nodes[0].node_id if run.nodes else none)} | tojson }}</script>
+{% endif %}
+{% endblock %}

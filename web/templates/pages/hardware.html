@@ -1,0 +1,161 @@
+{% extends "layout/base.html" %}
+
+{% block content %}
+<section class="sec">
+  <div class="sec-head">
+    <h2>硬件监控</h2>
+    <span class="muted small">节点 × 卡矩阵 · 逐卡时序 · 缺口显式标注（不插值、不假装连续）</span>
+  </div>
+
+  {% if nodes %}
+    <div class="node-tabs">
+      {% for node in nodes %}
+        <a class="tab {% if node.node_id == selected_node %}on{% endif %}" href="/hardware?node={{ node.node_id }}">
+          {{ node.node_id }}
+          {% if node.online is sameas true %}<span class="dot-sm hl-green"></span>
+          {% elif node.online is sameas false %}<span class="dot-sm hl-red"></span>
+          {% else %}<span class="dot-sm hl-unknown"></span>{% endif %}
+          <span class="muted small">{{ node.cards_label }}</span>
+        </a>
+      {% endfor %}
+    </div>
+
+    <div id="tl-hw-matrix"
+         hx-get="{{ frag_base }}/hw-matrix?node={{ selected_node or '' }}{% if latest_run %}&run_id={{ latest_run.run_id }}{% endif %}"
+         hx-trigger="every 5s"
+         hx-swap="innerHTML">
+      {% include "fragments/hw_matrix.html" with context %}
+    </div>
+
+    <div class="kpis kpis-4">
+      <div class="kpi">
+        <div class="kpi-label">采集间隔（三级）</div>
+        <div class="kpi-value kpi-value-text small num">
+          T1 {% if hw_latest.nodes and hw_latest.nodes[0].interval_s is not none %}{{ hw_latest.nodes[0].interval_s | fmt_num(0) }}s{% else %}—{% endif %}
+          · T2 10–15s · T3 5–15min
+        </div>
+        <div class="kpi-sub muted">
+          T1 <code>npu-smi info</code>（功耗/温度/显存）· T2 <code>info watch</code>（全卡真实利用率/HBM 带宽）· T3 逐卡 <code>-t usages</code>（长尾字段）
+        </div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">最近采样</div>
+        <div class="kpi-value num">
+          {% if hw_latest.age_s is not none %}<span class="kpi-value-text">{{ hw_latest.age_s | fmt_ago }}</span>{% else %}—{% endif %}
+        </div>
+        <div class="kpi-sub muted">各指标族的新鲜度见下方"最后更新时间"</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">丢点 / 缺口</div>
+        <div class="kpi-value num">{{ gaps | length }}</div>
+        <div class="kpi-sub muted">
+          {% if gaps %}缺口合计 {{ gaps | map(attribute='missing_samples') | select('number') | sum | fmt_int }} 点{% else %}无缺口记录{% endif %}
+        </div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">在线状态</div>
+        <div class="kpi-value kpi-value-text">
+          {% set current = (nodes | selectattr('node_id', 'equalto', selected_node) | list) %}
+          {% if current and current[0].online is sameas true %}<span class="dot-sm hl-green"></span> 在线
+          {% elif current and current[0].online is sameas false %}<span class="dot-sm hl-red"></span> 离线
+          {% else %}<span class="dot-sm hl-unknown"></span> 未知{% endif %}
+        </div>
+        <div class="kpi-sub muted">
+          {% if current %}最近心跳 {{ current[0].last_seen_ms | ts_tag }}{% else %}—{% endif %}
+        </div>
+      </div>
+    </div>
+
+    {% if gaps %}
+      <div class="banner banner-warn">
+        <strong>检测到 {{ gaps | length }} 处采样缺口</strong> —— 图上是断线，不是"指标平稳"：
+        <ul>
+          {% for gap in gaps[:8] %}
+            <li>{{ gap.from_ts_unix_ms | ts_tag }} → {{ gap.to_ts_unix_ms | ts_tag }}
+              · 缺 {{ gap.missing_samples | fmt_int }} 点
+              {% if gap.duration_s is not none %}· 时长 {{ gap.duration_s | fmt_duration }}{% endif %}
+              {% if gap.node_id %}· 节点 {{ gap.node_id }}{% endif %}</li>
+          {% endfor %}
+        </ul>
+      </div>
+    {% endif %}
+
+    <div class="sec-head">
+      <h3 class="h3">逐卡时序（{{ selected_node or '—' }}）</h3>
+      <span class="muted small">
+        {% if latest_run %}数据来自 run <a href="/runs/{{ latest_run.run_id }}">{{ latest_run.run_name }}</a>{% else %}暂无可用 run{% endif %}
+      </span>
+    </div>
+    {% if hw_series.nodes and hw_series.nodes[0].series %}
+      <div class="chartbox" data-tl-live="hw"
+           {% if latest_run %}data-run-id="{{ latest_run.run_id }}"
+           data-since-seq="0"
+           data-incremental-url="{{ api_base }}/runs/{{ latest_run.run_id }}/incremental"
+           data-incremental-fallback="{{ frag_base }}/runs/{{ latest_run.run_id }}/incremental"{% endif %}>
+        <header>
+          <span>利用率 / 温度（可切换指标；曲线断点 = 采样缺口）</span>
+          <span class="chartctl">
+            <button class="btn btn-xs" type="button" data-tl-hw-metric="util_pct">利用率</button>
+            <button class="btn btn-xs btn-ghost" type="button" data-tl-hw-metric="hbm_used_pct">显存</button>
+            <button class="btn btn-xs btn-ghost" type="button" data-tl-hw-metric="temp_celsius">温度</button>
+          </span>
+        </header>
+        <div class="chart chart-tall" id="tl-chart-hw"></div>
+      </div>
+      <p class="muted small">
+        逐卡曲线共 {{ hw_series.nodes[0].series | length }} 条（按实际卡数渲染，不假设 8 卡）；
+        采样间隔变化会在图上以竖虚线标注。
+      </p>
+    {% else %}
+      {% with empty_title="暂无逐卡时序数据",
+              empty_hint="时序数据来自具体的 run（hw.sample 按 run 落库）。等节点上报第一批硬件采样后即可看到曲线。" %}
+        {% include "partials/empty.html" %}
+      {% endwith %}
+    {% endif %}
+
+    <div class="sec-head"><h3 class="h3">调整采集间隔</h3></div>
+    <p class="muted">
+      v1 界面只读，不能远程改客户端配置。三级通道各自可调；需要调整时在节点侧用参数重启 sidecar（下一次心跳生效）：
+    </p>
+    <pre class="cmd">python3 -m trainlive sidecar --node {{ selected_node or 'cp0' }} --log logs/train.log \
+  --config config.yaml --run-name &lt;run 名&gt; \
+  --hw-interval {{ suggested_hw_interval_s }} --hw-deep-interval 300</pre>
+    <p class="muted small">
+      <code>--hw-interval</code> 控制 T1（默认 5 s）；T2/T3 与慢层轮转由客户端按实测耗时自适应
+      （单次采集需 &lt; 间隔的 10%，否则自动放宽）。</p>
+    <p class="muted small">写操作（一键存档）由 run 详情页发起；本页不含启动/停止/编辑等写入口。</p>
+
+    <div class="sec-head"><h3 class="h3">节点明细</h3></div>
+    <div class="tablewrap">
+      <table class="tbl">
+        <thead><tr><th>节点</th><th>主机名 / IP</th><th>NPU</th><th>驱动 / CANN</th><th>本地盘余量</th><th>最近心跳</th></tr></thead>
+        <tbody>
+          {% for node in nodes %}
+            <tr>
+              <td><a href="/hardware?node={{ node.node_id }}">{{ node.node_id }}</a></td>
+              <td class="mono small">{{ node.hostname | dash }}<br>{{ node.ip | dash }}</td>
+              <td>{{ node.npu_model | dash }} × {{ node.npu_count | fmt_int }}</td>
+              <td class="small">{{ node.driver_version | dash }} / {{ node.cann_version | dash }}</td>
+              <td class="num">
+                {% if node.disk.free_bytes is not none %}
+                  {{ node.disk.free_bytes | fmt_bytes }} / {{ node.disk.total_bytes | fmt_bytes }}
+                {% else %}—{% endif %}
+              </td>
+              <td>{{ node.last_seen_ms | ts_tag }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    {% with empty_title="还没有任何节点",
+            empty_hint="节点在第一次上报时自动登记；也可以先用管理员脚本签发节点 token。",
+            empty_cmd="tlive-node-add --node cp0 --server https://172.16.12.75:15001 --token-file /root/.trainlive_token" %}
+      {% include "partials/empty.html" %}
+    {% endwith %}
+  {% endif %}
+
+  <script type="application/json" id="tl-hw-series-init">{{ hw_series | tojson }}</script>
+  <script type="application/json" id="tl-hw-extra-init">{{ {'gaps': gaps, 'node_id': selected_node, 'run_id': (latest_run.run_id if latest_run else none)} | tojson }}</script>
+</section>
+{% endblock %}

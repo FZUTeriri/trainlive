@@ -1,0 +1,11 @@
+{# 取数失败降级提示：任何一块数据取不到都告诉用户，绝不静默显示空/零 #}
+{% if page_errors %}
+  <details class="banner banner-warn" open>
+    <summary><strong>{{ page_errors | length }} 项数据取数失败</strong> —— 页面其余部分仍然可用；下方区块显示为「—」而不是猜一个 0。</summary>
+    <ul>
+      {% for issue in page_errors %}
+        <li><code>{{ issue.source }}</code>：{{ issue.error }}</li>
+      {% endfor %}
+    </ul>
+  </details>
+{% endif %}

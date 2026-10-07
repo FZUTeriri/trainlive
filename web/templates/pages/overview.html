@@ -1,0 +1,131 @@
+{% extends "layout/base.html" %}
+
+{% block content %}
+{# ---------- KPI ---------- #}
+{% set running_count = stats.runs_running if stats.runs_running is not none else active_runs | length %}
+<section class="kpis">
+  <div class="kpi">
+    <div class="kpi-label">运行中</div>
+    <div class="kpi-value num">{{ running_count | fmt_int }}</div>
+    <div class="kpi-sub muted">
+      {% if runs_total_estimate is not none %}共 {{ runs_total_estimate | fmt_int }} 个 run{% else %}按最新 50 个 run 统计{% endif %}
+    </div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">今日新增 run</div>
+    <div class="kpi-value num">{{ stats.runs_today | fmt_int }}</div>
+    <div class="kpi-sub muted">统计窗口 {{ stats.window or '24h' }}</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">归档容量</div>
+    <div class="kpi-value num">
+      {% if archive_usage and archive_usage.available %}{{ archive_usage.pct | fmt_pct }}{% else %}—{% endif %}
+    </div>
+    <div class="kpi-sub muted">
+      {% if archive_usage and archive_usage.available %}
+        已用 {{ archive_usage.used_bytes | fmt_bytes }} / 共 {{ archive_usage.total_bytes | fmt_bytes }}
+      {% else %}服务端未提供容量数据{% endif %}
+    </div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">上报吞吐</div>
+    <div class="kpi-value num">{{ stats.batches_per_min | fmt_num(1) }}<span class="kpi-unit">批/分钟</span></div>
+    <div class="kpi-sub muted">记录 {{ stats.records_per_s | fmt_num(1) }}/s · 流量 {{ stats.bytes_per_s | fmt_bytes }}/s</div>
+  </div>
+</section>
+
+{# ---------- 正在运行 ---------- #}
+<section class="sec">
+  <div class="sec-head">
+    <h2>正在运行</h2>
+    <span class="muted small">卡片每 5 s 局部刷新（不整页刷新）</span>
+  </div>
+  <div id="tl-run-cards"
+       hx-get="{{ frag_base }}/run-cards?status=running&limit=12"
+       hx-trigger="every 5s"
+       hx-swap="innerHTML">
+    {% include "fragments/run_cards.html" with context %}
+  </div>
+</section>
+
+{# ---------- 最近 run ---------- #}
+<section class="sec">
+  <div class="sec-head">
+    <h2>最近完成 / 结束的 run</h2>
+    <a class="btn btn-ghost" href="/runs">查看全部训练 →</a>
+  </div>
+  {% if recent_runs %}
+    <div class="tablewrap">
+      <table class="tbl">
+        <thead>
+          <tr>
+            <th class="cb"></th><th>Run</th><th>项目</th><th>状态</th><th>开始时间</th><th>时长</th>
+            <th>进度</th><th>train/loss</th><th>val/loss</th><th>拓扑</th><th>卡利用率</th><th>产物</th><th>采集健康</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for run in recent_runs %}{% include "partials/run_row.html" with context %}{% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    {% with empty_title="还没有已结束的 run",
+            empty_hint="训练开始后，客户端第一次上报（run.register）就会出现在这里。若训练已启动仍为空，检查节点侧 sidecar 的 --server 与 token 配置。" %}
+      {% include "partials/empty.html" %}
+    {% endwith %}
+  {% endif %}
+</section>
+
+{# ---------- 节点 ---------- #}
+<section class="sec">
+  <div class="sec-head">
+    <h2>节点</h2>
+    <a class="btn btn-ghost" href="/hardware">硬件监控 →</a>
+  </div>
+  {% if nodes %}
+    <div class="tablewrap">
+      <table class="tbl">
+        <thead><tr><th>节点</th><th>主机名</th><th>状态</th><th>NPU</th><th>最近心跳</th><th>驱动 / CANN</th></tr></thead>
+        <tbody>
+          {% for node in nodes %}
+            <tr>
+              <td><a href="/hardware?node={{ node.node_id }}">{{ node.node_id }}</a></td>
+              <td class="mono small">{{ node.hostname | dash }}</td>
+              <td>
+                {% if node.online is sameas true %}<span class="pill st-finished">在线</span>
+                {% elif node.online is sameas false %}<span class="pill st-failed">离线</span>
+                {% else %}<span class="pill st-unknown">未知</span>{% endif %}
+              </td>
+              <td>{{ node.npu_model | dash }} × {{ node.npu_count | fmt_int }}</td>
+              <td>{{ node.last_seen_ms | ts_tag }}</td>
+              <td class="small">{{ node.driver_version | dash }} / {{ node.cann_version | dash }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    {% with empty_title="暂无节点",
+            empty_hint="节点在第一次上报时自动登记。管理员可用 tlive-node-add 预先签发节点 token。",
+            empty_cmd="tlive-node-add --node cp0 --server https://172.16.12.75:15001 --token-file /root/.trainlive_token" %}
+      {% include "partials/empty.html" %}
+    {% endwith %}
+  {% endif %}
+</section>
+
+{# ---------- 项目 ---------- #}
+{% if projects %}
+<section class="sec">
+  <div class="sec-head"><h2>项目</h2></div>
+  <div class="chips">
+    {% for p in projects %}
+      <a class="chip" href="/runs?project={{ p.project | urlencode }}">
+        <span class="chip-name">{{ p.project }}</span>
+        <span class="chip-num num">{{ p.run_count | fmt_int }}</span>
+        <span class="chip-sub muted">{{ p.last_activity_unix_ms | ts_tag }}</span>
+      </a>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,87 @@
+{% extends "layout/base.html" %}
+
+{% block content %}
+<section class="sec">
+  <div class="sec-head">
+    <h2>训练 Run</h2>
+    <span class="muted small">
+      {% if runs_total_estimate is not none %}共约 {{ runs_total_estimate | fmt_int }} 个{% endif %}
+      当前显示 {{ runs | length }} 个
+    </span>
+  </div>
+
+  <form class="filters" method="get" action="/runs">
+    <label>项目
+      <select name="project">
+        <option value="">全部</option>
+        {% for p in projects %}
+          <option value="{{ p.project }}" {% if filters.project == p.project %}selected{% endif %}>{{ p.project }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>状态
+      <select name="status">
+        <option value="">全部</option>
+        {% for key, label in STATUS_LABELS.items() %}
+          <option value="{{ key }}" {% if filters.status == key %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>节点
+      <input type="text" name="node_id" value="{{ filters.node_id or '' }}" placeholder="cp0">
+    </label>
+    <label>搜索
+      <input type="text" name="q" value="{{ filters.q or '' }}" placeholder="run 名 / client_run_id / 启动命令">
+    </label>
+    <label>排序
+      <select name="sort">
+        {% for key, label in [('started_at','开始时间'), ('loss','loss'), ('duration','时长')] %}
+          <option value="{{ key }}" {% if filters.sort == key %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>方向
+      <select name="order">
+        <option value="desc" {% if filters.order == 'desc' %}selected{% endif %}>倒序</option>
+        <option value="asc" {% if filters.order == 'asc' %}selected{% endif %}>正序</option>
+      </select>
+    </label>
+    <button class="btn" type="submit">筛选</button>
+    <a class="btn btn-ghost" href="/runs">重置</a>
+  </form>
+
+  <div class="comparebar" data-tl-comparebar hidden>
+    <span>已选 <b class="num" data-tl-compare-count>0</b> 个 run</span>
+    <span class="muted small">对比视图为 v2 规划项；当前请分别打开两个 run 详情页对照曲线。</span>
+    <button class="btn btn-ghost" type="button" data-tl-compare-clear>清空</button>
+  </div>
+
+  {% if runs %}
+    <div class="tablewrap">
+      <table class="tbl">
+        <thead>
+          <tr>
+            <th class="cb"></th><th>Run</th><th>项目</th><th>状态</th><th>开始时间</th><th>时长</th>
+            <th>进度</th><th>train/loss</th><th>val/loss</th><th>拓扑</th><th>卡利用率</th><th>产物</th><th>采集健康</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for run in runs %}{% include "partials/run_row.html" with context %}{% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="pager">
+      {% if next_cursor %}
+        <a class="btn" href="/runs?{{ {'project': filters.project, 'status': filters.status, 'node_id': filters.node_id, 'q': filters.q, 'sort': filters.sort, 'order': filters.order, 'limit': filters.limit, 'cursor': next_cursor} | urlencode }}">下一页 →</a>
+      {% else %}
+        <span class="muted small">已到最后一页</span>
+      {% endif %}
+    </div>
+  {% else %}
+    {% with empty_title="没有匹配的 run",
+            empty_hint="换一个筛选条件，或等待训练侧上报。若完全没有任何 run，请先确认节点 sidecar 已启动并成功上报（见 /hardware 页与顶栏采集健康角标）。" %}
+      {% include "partials/empty.html" %}
+    {% endwith %}
+  {% endif %}
+</section>
+{% endblock %}

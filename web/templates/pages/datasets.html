@@ -1,0 +1,66 @@
+{% extends "layout/base.html" %}
+
+{% block content %}
+<section class="sec">
+  <div class="sec-head">
+    <h2>数据集</h2>
+    <span class="muted small">按 role 分组 · 元信息与文件清单只读</span>
+  </div>
+
+  <form class="filters" method="get" action="/datasets">
+    <label>用途
+      <select name="role">
+        <option value="">全部</option>
+        {% for r in ['train', 'val', 'eval', 'test', 'other'] %}
+          <option value="{{ r }}" {% if filters.role == r %}selected{% endif %}>{{ r }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>标签 <input type="text" name="tag" value="{{ filters.tag or '' }}" placeholder="mock"></label>
+    <label>搜索 <input type="text" name="q" value="{{ filters.q or '' }}" placeholder="名称 / 路径"></label>
+    <button class="btn" type="submit">筛选</button>
+    <a class="btn btn-ghost" href="/datasets">重置</a>
+  </form>
+
+  {% if datasets %}
+    {% for role, items in grouped.items() %}
+      <h3 class="h3">{{ role }} <span class="muted small">{{ items | length }} 条</span></h3>
+      <div class="dcards">
+        {% for ds in items %}
+          <a class="dcard" href="/datasets/{{ ds.dataset_id }}">
+            <div class="dcard-head">
+              <span class="badge">{{ ds.role }}</span>
+              <span class="badge badge-muted">{{ ds.format | dash }}</span>
+              {% if ds.previewable is sameas false %}<span class="badge badge-warn" title="该数据集标记为不可预览">不可预览</span>{% endif %}
+            </div>
+            <div class="dcard-name">{{ ds.name }}</div>
+            <div class="mono small path" title="{{ ds.path | dash }}">{{ ds.path | mid_path(28, 30) }}</div>
+            <dl class="dcard-meta">
+              <div><dt>大小</dt><dd class="num">{{ ds.size_bytes | fmt_bytes }}</dd></div>
+              <div><dt>文件数</dt><dd class="num">{{ ds.file_count | fmt_int }}</dd></div>
+              <div><dt>样本数</dt><dd class="num">{{ ds.num_samples | fmt_int }}</dd></div>
+              <div><dt>sha256</dt><dd class="mono">{{ ds.sha256 | short_hash(10) }}</dd></div>
+              <div><dt>来源</dt><dd>{{ ds.source | dash }}</dd></div>
+              <div><dt>关联 run</dt><dd class="num">{{ ds.run_refs | length }}</dd></div>
+            </dl>
+            {% if ds.tags %}
+              <div class="tags">{% for tag in ds.tags %}<span class="tag">{{ tag }}</span>{% endfor %}</div>
+            {% endif %}
+          </a>
+        {% endfor %}
+      </div>
+    {% endfor %}
+    {% if next_cursor %}
+      <div class="pager">
+        <a class="btn" href="/datasets?cursor={{ next_cursor | urlencode }}">下一页 →</a>
+      </div>
+    {% endif %}
+  {% else %}
+    {% with empty_title="还没有登记数据集",
+            empty_hint="数据集条目记录名称、role、路径、大小、样本数与元信息（不做全量扫描）。用 CLI 登记：" ,
+            empty_cmd="tlive-dataset-add --name mock_vl_tiny_train --role train --path /home/finetune_qwen3_6_35B/MindSpeed-MM/data/mocked_vl_data_tiny/mock_data_pic_num_1_textlen_64.json --format json" %}
+      {% include "partials/empty.html" %}
+    {% endwith %}
+  {% endif %}
+</section>
+{% endblock %}

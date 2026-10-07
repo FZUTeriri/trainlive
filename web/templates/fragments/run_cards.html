@@ -1,0 +1,51 @@
+{# 正在运行的 run 卡片（总览页 + 片段轮询共用）
+   上下文兼容：总览页给的是 `active_runs`（契约 §4 顶层键），片段路由给的是 `runs`。 #}
+{% set card_runs = runs if runs is defined else (active_runs if active_runs is defined else []) %}
+{% if card_runs %}
+  <div class="rcards">
+    {% for run in card_runs %}
+      <a class="rcard" href="/runs/{{ run.run_id }}">
+        <div class="rcard-top">
+          <span class="pill {{ run.status_class }}">{{ run.status_label }}</span>
+          <span class="dot-sm hl-{{ run.health.level }}" title="{{ run.health.label }}"></span>
+        </div>
+        <div class="rcard-name">{{ run.run_name }}</div>
+        <div class="rcard-project muted">{{ run.project }}</div>
+
+        <div class="rcard-loss">
+          <span class="big num">{{ run.loss | fmt_num(4) }}</span>
+          <span class="unit muted">train/loss</span>
+          {% if run.val_loss is not none %}
+            <span class="valbox num" title="验证 loss（存在验证数据）">val {{ run.val_loss | fmt_num(4) }}</span>
+          {% else %}
+            <span class="valbox muted" title="当前日志没有验证行，未启用验证（F7）—— 不显示 0 占位">未启用验证</span>
+          {% endif %}
+        </div>
+
+        <div class="bar">
+          {% if run.progress_pct is not none %}<i style="width: {{ '%.1f' % run.progress_pct }}%"></i>{% endif %}
+        </div>
+        <div class="rcard-meta">
+          <span class="num">
+            step {% if run.last_step is not none %}{{ run.last_step | fmt_int }}{% else %}—{% endif %}
+            / {% if run.total_steps is not none %}{{ run.total_steps | fmt_int }}{% else %}—{% endif %}
+          </span>
+          <span>{{ run.nodes_label }}</span>
+          <span class="num" data-tl-elapsed data-started-ms="{{ run.started_at_unix_ms or '' }}">
+            {{ run.duration_s | fmt_duration }}
+          </span>
+        </div>
+        <div class="rcard-foot muted small">
+          <span>启动 {{ run.started_at_unix_ms | ts_tag }}</span>
+          <span>ETA {{ run.eta_s | fmt_duration }}</span>
+        </div>
+      </a>
+    {% endfor %}
+  </div>
+{% else %}
+  {% with empty_title="当前没有正在运行的训练",
+          empty_hint="训练开始后这里会出现实时卡片（loss / step 进度 / 卡数 / 采集健康色）。启动 sidecar 的命令示例：" ,
+          empty_cmd="python3 -m trainlive sidecar --node cp0 --log logs/train.log --config config.yaml --run-name qwen36-35b-verify" %}
+    {% include "partials/empty.html" %}
+  {% endwith %}
+{% endif %}

@@ -1,0 +1,36 @@
+{# 事件时间线：checkpoint 落盘 / 验证 / 异常 / 采集异常 #}
+{% if events %}
+  <ol class="timeline">
+    {% for ev in events %}
+      <li class="tl-item {{ ev.severity_class }}" data-tl-event-id="{{ ev.event_id or '' }}">
+        <div class="tl-mark"></div>
+        <div class="tl-body">
+          <div class="tl-head">
+            <span class="badge {{ 'badge-bad' if ev.severity == 'error' else ('badge-warn' if ev.severity == 'warn' else 'badge-info') }}">
+              {{ ev.severity_label }}
+            </span>
+            <strong>{{ ev.kind_label }}</strong>
+            <span class="muted small mono">{{ ev.kind }}</span>
+            {% if ev.step is not none %}<span class="badge">step {{ ev.step | fmt_int }}</span>{% endif %}
+            <span class="muted small">{{ ev.ts_unix_ms | ts_tag }}</span>
+          </div>
+          <div class="tl-msg">{{ ev.message | dash }}</div>
+          {% if ev.payload_rows %}
+            <details class="tl-payload">
+              <summary class="muted small">payload（{{ ev.payload_rows | length }} 项）</summary>
+              <table class="mini">
+                <tbody>
+                  {% for row in ev.payload_rows %}
+                    <tr><th>{{ row.key }}</th><td class="mono small">{{ row.value }}</td></tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </details>
+          {% endif %}
+        </div>
+      </li>
+    {% endfor %}
+  </ol>
+{% else %}
+  <p class="muted">暂无事件。checkpoint 落盘、验证、异常与采集告警都会记录在这里。</p>
+{% endif %}

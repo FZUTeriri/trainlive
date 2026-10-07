@@ -1,0 +1,41 @@
+{# run 列表行（/runs 页与片段共用） #}
+<tr class="runrow" data-run-id="{{ run.run_id }}">
+  <td class="cb">
+    <input type="checkbox" class="tl-compare" value="{{ run.run_id }}" aria-label="选择 {{ run.run_name }} 用于对比">
+  </td>
+  <td>
+    <a class="runlink" href="/runs/{{ run.run_id }}">{{ run.run_name }}</a>
+    <div class="muted small mono">{{ run.run_id }}</div>
+  </td>
+  <td><span class="badge">{{ run.project }}</span></td>
+  <td><span class="pill {{ run.status_class }}">{{ run.status_label }}</span></td>
+  <td class="num">{{ run.started_at_unix_ms | ts_tag }}</td>
+  <td class="num">{{ run.duration_s | fmt_duration }}</td>
+  <td>
+    {% if run.last_step is not none %}
+      <div class="bar bar-sm"><i style="width: {{ '%.1f' % (run.progress_pct or 0) }}%"></i></div>
+      <span class="num small">{{ run.last_step | fmt_int }} / {{ run.total_steps | fmt_int if run.total_steps is not none else '—' }}</span>
+    {% else %}<span class="muted">—</span>{% endif %}
+  </td>
+  <td class="num">{{ run.loss | fmt_num(4) }}</td>
+  <td class="num">
+    {% if run.val_loss is not none %}{{ run.val_loss | fmt_num(4) }}
+    {% else %}<span class="muted" title="当前日志没有验证行 —— 未启用验证（F7），不显示 0">未启用验证</span>{% endif %}
+  </td>
+  <td class="num">{{ run.nodes_label }}</td>
+  <td>
+    <span class="hw-avg num" title="最新一次采样的平均卡利用率">
+      {{ run.avg_util_pct | fmt_pct }}
+    </span>
+  </td>
+  <td class="num">
+    {% if run.asset_count %}{{ run.asset_count }} 项 / {{ run.asset_total_bytes | fmt_bytes }}
+    {% else %}<span class="muted">—</span>{% endif %}
+  </td>
+  <td>
+    <span class="dot-sm hl-{{ run.health.level }}"
+          title="{{ run.health.label }} · 缺口 {{ run.health.missing_total | fmt_int }} 点 · 丢弃 {{ run.health.lost | fmt_int }} · 解析未命中 {{ run.counters.parse_miss_total | fmt_int }}"></span>
+    <span class="small muted">{{ run.health.label }}</span>
+    {% if run.health.missing_total %}<span class="small muted num">（缺 {{ run.health.missing_total | fmt_int }}）</span>{% endif %}
+  </td>
+</tr>

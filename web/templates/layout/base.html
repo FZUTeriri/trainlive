@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page_title }} · trainlive</title>
+  <link rel="icon" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/css/app.css">
+  {# 全部本地内置（vendored），无 CDN、无构建步骤 —— 校园网内浏览器不依赖外网 #}
+  <script src="/static/vendor/htmx.min.js" defer></script>
+  <script src="/static/vendor/echarts.min.js"></script>
+  <script src="/static/vendor/codemirror6.bundle.js"></script>
+  <script src="/static/js/metric_store.js"></script>
+  <script src="/static/js/charts.js"></script>
+  <script src="/static/js/app.js" defer></script>
+  <script src="/static/js/live.js" defer></script>
+  <script src="/static/js/viewer.js" defer></script>
+</head>
+<body data-api-base="{{ api_base }}" data-frag-base="{{ frag_base }}">
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/">trainlive<span class="brand-sub">训练可视化</span></a>
+    <nav class="nav">
+      <a href="/" class="{% if active_nav == 'overview' %}on{% endif %}">总览</a>
+      <a href="/runs" class="{% if active_nav == 'runs' %}on{% endif %}">训练</a>
+      <a href="/hardware" class="{% if active_nav == 'hardware' %}on{% endif %}">硬件</a>
+      <a href="/models" class="{% if active_nav == 'models' %}on{% endif %}">模型</a>
+      <a href="/datasets" class="{% if active_nav == 'datasets' %}on{% endif %}">数据集</a>
+    </nav>
+    <div class="topbar-right">
+      {% include "partials/usage_bar.html" %}
+      {% include "partials/health_badge.html" %}
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  {% include "partials/errors.html" %}
+  {% block content %}{% endblock %}
+</main>
+
+<footer class="foot">
+  <span>trainlive · 只读展示（v1 不含任何写操作：启动/停止/编辑均不在本界面）</span>
+  <span class="muted">数据源：PostgreSQL · 实时刷新：2 s 增量轮询</span>
+</footer>
+{% block scripts %}{% endblock %}
+</body>
+</html>

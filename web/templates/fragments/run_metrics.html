@@ -1,0 +1,4 @@
+{# run 曲线片段：按契约 §4 返回 JSON（由 ECharts 渲染）。
+   本模板只做一件事：把归一化后的 metrics 视图模型原样输出为 JSON。
+   Jinja 的 `tojson` 会转义 `<` / `>` / `&`（`\u003c` 等），因此不会出现 `</script>` 注入。 #}
+{{ {'run_id': run_id, 'metrics': metrics, 'page_errors': page_errors} | tojson }}
