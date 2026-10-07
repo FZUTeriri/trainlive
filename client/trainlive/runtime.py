@@ -100,6 +100,7 @@ class Runtime:
         self.cfg.node_id = self.identity.node_id
         self.node_id = self.identity.node_id
         self.session_id = new_session_id()
+        self._state_client_run_id: Optional[str] = None
         self.client_run_id = cfg.client_run_id or _client_run_id(cfg, self.node_id)
         self.run_name = cfg.run_name or self.client_run_id
         self.project = cfg.project or "default"
@@ -111,6 +112,10 @@ class Runtime:
         self.state_dir = os.path.join(cfg.buffer_dir, "state")
         self.run_id: Optional[str] = None
         self._load_state()
+        if not cfg.client_run_id and self._state_client_run_id:
+            self.client_run_id = self._state_client_run_id
+            self.logger.debug("复用上次的 client_run_id=%s（断网重放同一 run）"
+                              % self.client_run_id)
 
         self.wal = WalBuffer(cfg.buffer_dir, max_bytes=cfg.buffer_max_mb * 1024 * 1024,
                              warn_pct=cfg.buffer_warn_pct,
@@ -190,6 +195,8 @@ class Runtime:
                 data = json.load(fh)
             if isinstance(data, dict):
                 self.run_id = data.get("run_id") or None
+                # 断网重放：必须复用上次的 client_run_id，否则补发数据会落到另一个 run
+                self._state_client_run_id = data.get("client_run_id") or None
         except Exception:
             self.run_id = None
 
@@ -388,6 +395,14 @@ class Runtime:
             t0 = time.monotonic()
             try:
                 snap = self.collector.collect()
+                if not snap.get("cards"):
+                    # npu-smi 不可用/无卡：空 cards 的 hw.sample 会被服务端拒（empty: cards），
+                    # 也会掩盖"采不到"的事实 → 直接不发，只计数。
+                    self.counters.inc("hw_skipped_no_cards_total")
+                    self.logger.debug("本次 NPU 采样无卡，跳过 hw.sample（npu-smi 不可用？）")
+                    elapsed = time.monotonic() - t0
+                    self._stopped.wait(max(0.5, self.cfg.hw_interval_s - elapsed))
+                    continue
                 self.hw_sample_seq += 1
                 rec = R.hw_sample(
                     seq=self.pipeline.next_seq("hw"),
@@ -452,10 +467,18 @@ class Runtime:
                 rec = R.metrics(seq=self.pipeline.next_seq("train"), stream="train",
                                 step=row["step"], values=_metric_values(row))
                 self.pipeline.submit(rec, P1)
+                self.logger.debug("解析到训练点 step=%s/%s loss=%s lr=%s grad_norm=%s "
+                                  "iter_ms=%s samples=%s"
+                                  % (row["step"], row["total"], row["loss"],
+                                     row["learning_rate"], row["grad_norm"],
+                                     row["iteration_time_ms"],
+                                     row["consumed_samples"]))
             elif kind == "val":
                 rec = R.metrics(seq=self.pipeline.next_seq("val"), stream="val",
                                 step=item["step"], values={"val/loss": item["loss"]})
                 self.pipeline.submit(rec, P1)
+                self.logger.debug("解析到验证点 step=%s val/loss=%s steps=%s"
+                                  % (item["step"], item["loss"], item.get("steps")))
             elif kind == "checkpoint":
                 self.checkpoint_saved_monotonic = time.monotonic()
                 payload = {"path": None, "save_root": self.checkpoint_root}
@@ -464,7 +487,8 @@ class Runtime:
                     try:
                         fields = register_checkpoint_fields(
                             self.checkpoint_root, int(item["step"]),
-                            expected_shards=_expected_shards())
+                            expected_shards=_expected_shards(),
+                            node_id=self.node_id)
                         payload.update({k: fields.get(k) for k in
                                         ("path", "size_bytes", "file_count",
                                          "manifest_sha256", "ready")})
@@ -476,6 +500,9 @@ class Runtime:
                              step=item["step"], message=item.get("message"),
                              payload=payload)
                 self.pipeline.submit(ev, P1)
+                self.logger.debug("解析到 checkpoint 事件 step=%s path=%s ready=%s"
+                                  % (item["step"], payload.get("path"),
+                                     payload.get("ready")))
                 if (fields and fields.get("path") and fields.get("ready")
                         and self.cfg.register_assets):
                     self._register_asset_from_fields(fields)      # 关键 checkpoint 事件
@@ -565,9 +592,17 @@ class Runtime:
                     self.counters.inc("invalid_batch_total")
                     continue
                 attempts = int(info.get("attempts", 0))
+                if self.logger:
+                    self.logger.debug("发送批次 %s（stream=%s records=%d 第%d次尝试）"
+                                      % (env.get("batch_id"), env.get("stream"),
+                                         len(env.get("records") or []), attempts + 1))
                 resp, done = self._send_envelope(env, blob, attempts)
                 if done:
                     self.wal.ack(leased)
+                    if self.logger:
+                        self.logger.debug("批次 %s 已确认（status=%s duplicate=%s）"
+                                          % (env.get("batch_id"), resp.status,
+                                             resp.body.get("duplicate")))
                     continue
                 # --- 失败处理 ---
                 kind = resp.kind
@@ -826,6 +861,10 @@ class Runtime:
             is_dir = os.path.isdir(str(path))
         except Exception:
             is_dir = False
+        if not os.path.exists(str(path)):
+            self.counters.inc("asset_skipped_missing_path_total")
+            self.logger.warn("跳过资产登记（路径不存在）：%s" % path)
+            return None
         if compute_manifest and is_dir:
             t = threading.Thread(
                 target=self._guard(self._asset_worker),
@@ -852,7 +891,8 @@ class Runtime:
             rec = R.asset_register(
                 seq=self.pipeline.next_seq("asset"), asset_id=asset_id, kind=kind,
                 name=name or os.path.basename(str(path).rstrip("/")), path=str(path),
-                location=classify_storage(str(path)), size_bytes=size, file_count=fcount,
+                location=classify_storage(str(path), node_id=self.node_id),
+                size_bytes=size, file_count=fcount,
                 largest_file_bytes=largest, manifest_sha256=manifest_sha, step=step,
                 format=(kind.split(".")[-1] if kind.startswith("checkpoint.") else None),
                 keep=keep, model_ref=model_ref,
@@ -871,7 +911,8 @@ class Runtime:
         rec = R.asset_register(
             seq=self.pipeline.next_seq("asset"), asset_id=asset_id, kind=kind,
             name=name or os.path.basename(path.rstrip("/")), path=os.path.realpath(path),
-            location=classify_storage(path), size_bytes=man.get("size_bytes"),
+            location=classify_storage(path, node_id=self.node_id),
+            size_bytes=man.get("size_bytes"),
             file_count=man.get("file_count"),
             largest_file_bytes=man.get("largest_file_bytes"),
             manifest_sha256=man.get("manifest_sha256"), step=step,
@@ -890,7 +931,15 @@ class Runtime:
             return None
         try:
             from .datasets import describe_dataset
-            info = describe_dataset(path, fmt=fmt, scan_lines=scan_lines)
+            info = describe_dataset(path, fmt=fmt, scan_lines=scan_lines,
+                                    node_id=self.node_id)
+            if not info.get("sha256"):
+                # 服务端 dataset.register 要求 sha256（64 hex）；缺了会整批 400。
+                # 宁可本地不登记 + 明确告警，也不要把毒丸记录塞进批次。
+                self.counters.inc("dataset_skipped_no_sha256_total")
+                self.logger.warn("跳过数据集登记（算不出 sha256，可能是超大文件）：%s"
+                                 % path)
+                return None
             rec = R.dataset_register(
                 seq=self.pipeline.next_seq("dataset"), dataset_id=new_id(), name=name,
                 role=role, fmt=info.get("format") or fmt or "other", path=str(path),

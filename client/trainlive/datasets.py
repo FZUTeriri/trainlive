@@ -132,13 +132,13 @@ def _count_samples(path: str, fmt: str, size: Optional[int]) -> Optional[int]:
 
 
 def describe_dataset(path: str, *, fmt: Optional[str] = None,
-                     scan_lines: int = 100) -> dict:
+                     scan_lines: int = 100, node_id: Optional[str] = None) -> dict:
     """采集 dataset.register 需要的字段（不抛异常，取不到给 None）。"""
     real = os.path.realpath(path) if os.path.exists(path) else path
     out: dict = {"path": real, "format": fmt or _detect_format(real),
                  "file_count": None, "size_bytes": None, "sha256": None,
                  "num_samples": None, "schema": None,
-                 "location": classify_storage(real),
+                 "location": classify_storage(real, node_id=node_id),
                  "meta": {}}
     if os.path.isdir(real):
         man = dir_manifest(real)

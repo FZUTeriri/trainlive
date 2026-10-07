@@ -163,11 +163,22 @@ def dir_manifest(path: str, *, max_entries: int = 100000,
     }
 
 
-def classify_storage(path: str, *, mounts_file: str = "/proc/mounts",
-                     root: str = "/") -> dict:
-    """判定资产落在哪种存储（决定归档可行性，docs/02 §2.7）。
+def classify_storage(path: str, *, node_id: Optional[str] = None,
+                     mounts_file: str = "/proc/mounts", root: str = "/") -> dict:
+    """判定资产落在哪种存储（决定归档可行性，docs/02 §2.7 + 契约 **F17**）。
 
-    storage ∈ container-local-disk | host-disk | nfs:/<server> | object-store | unknown
+    **F17 冻结形状**：`location` 必须是结构化 dict，且 `node_id` 与 `storage` 都是字符串
+    （服务端 `_validate_asset_register` 硬校验这两个键；缺 `node_id` 会整批 400）：
+
+    ```json
+    {"node_id": "cp0", "storage": "nfs", "server": "172.16.8.100",
+     "export": "/AI_space/.../home-train-cp0", "mount_point": "/home",
+     "fstype": "nfs4", "real_path": "/home/.../iter_0000006"}
+    ```
+
+    `storage` 词表：`container-local-disk` | `host-disk` | `nfs` | `object-store`
+    （另有 `tmpfs` / `bind` / `unknown` 作为更精确的补充值；**NFS 细节放 server/export**，
+    绝不塞进 storage 字符串）。
     """
     try:
         real = os.path.realpath(path)
@@ -178,31 +189,52 @@ def classify_storage(path: str, *, mounts_file: str = "/proc/mounts",
     source = None
     best_len = -1
     try:
-        with open(os.path.join(root, mounts_file.lstrip("/")) if root != "/"
-                  else mounts_file, "r", encoding="utf-8", errors="replace") as fh:
+        mf = os.path.join(root, mounts_file.lstrip("/")) if root != "/" else mounts_file
+        with open(mf, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 parts = line.split()
                 if len(parts) < 3:
                     continue
                 src, mp, fs = parts[0], parts[1], parts[2]
                 base = mp.rstrip("/") or "/"
-                hit = any(c == mp or c == base or c.startswith(base + "/")
+                prefix = base if base.endswith("/") else base + "/"
+                hit = any(c == base or c == mp or c.startswith(prefix)
                           for c in (real, path))
                 if hit and len(mp) > best_len:
                     best_len = len(mp)
                     mount_point, fstype, source = mp, fs, src
     except Exception:
         pass
-    storage = "unknown"
-    if fstype and fstype.startswith("nfs"):
-        # 只保留 NFS 服务器（导出路径对"能否原地搬迁"的判断没有意义）
-        storage = "nfs:%s" % ((source or "?").split(":")[0])
-    elif fstype in ("overlay", "ext4", "xfs", "btrfs"):
-        storage = "container-local-disk" if fstype == "overlay" else "host-disk"
-    elif fstype:
-        storage = fstype
-    return {"storage": storage, "fstype": fstype, "mount_point": mount_point,
-            "real_path": real}
+
+    fs = (fstype or "").lower()
+    server = None
+    export = None
+    if fs.startswith("nfs") or (source and ":" in (source or "") and fs.startswith("nfs")):
+        storage = "nfs"
+        server = (source or "?").split(":", 1)[0]
+        export = (source or "").split(":", 1)[1] if ":" in (source or "") else None
+    elif fs == "overlay":
+        storage = "container-local-disk"
+    elif fs in ("tmpfs", "ramfs", "devtmpfs"):
+        storage = "tmpfs"
+    elif fs in ("ext4", "ext3", "ext2", "xfs", "btrfs", "zfs", "f2fs"):
+        storage = "host-disk"
+    elif fs in ("", "none") and source and str(source).startswith("/"):
+        storage = "bind"
+    elif fs:
+        storage = fs
+    else:
+        storage = "unknown"
+
+    return {
+        "node_id": node_id,                 # F17：必填
+        "storage": storage,
+        "server": server,
+        "export": export,
+        "mount_point": mount_point,
+        "fstype": fstype,
+        "real_path": real,
+    }
 
 
 def file_sha256(path: str, *, max_bytes: Optional[int] = None) -> Optional[str]:
@@ -225,7 +257,8 @@ def file_sha256(path: str, *, max_bytes: Optional[int] = None) -> Optional[str]:
 
 def register_checkpoint_fields(save_root: str, step: int, *,
                                compute_manifest: bool = True,
-                               expected_shards: int = DEFAULT_EXPECTED_SHARDS) -> dict:
+                               expected_shards: int = DEFAULT_EXPECTED_SHARDS,
+                               node_id: Optional[str] = None) -> dict:
     """汇总登记一个 checkpoint 需要的字段（含 F13 就绪判据）。"""
     d = checkpoint_dir_for(save_root, step)
     if not d:
@@ -238,7 +271,7 @@ def register_checkpoint_fields(save_root: str, step: int, *,
         "step": int(step),
         "ready": ready["ready"],
         "readiness": ready,
-        "location": classify_storage(d),
+        "location": classify_storage(d, node_id=node_id),
         "size_bytes": man.get("size_bytes"),
         "file_count": man.get("file_count"),
         "largest_file_bytes": man.get("largest_file_bytes"),

@@ -42,6 +42,9 @@ ITEMS = [
     ("15", "test_15_npu_zombie", "F3 watch 采集不留僵尸进程"),
     ("16", "test_16_zero_deps", "F15 客户端零依赖（-S 干净环境）"),
     ("17", "test_17_cli", "CLI 入口可执行性（--help / doctor / 真起 sidecar + SIGTERM）"),
+    ("18", "test_18_aicore_source", "AICore 字段溯源（T1 恒 0 不得冒充真实利用率）"),
+    ("19", "test_19_minimal_run", "最小 run 形状（Q1/Q2/Q10/Q12/Q13 字段类型）"),
+    ("20", "test_20_record_reconcile", "记录类型全量对拍（客户端构造 → 服务端校验）"),
 ]
 
 

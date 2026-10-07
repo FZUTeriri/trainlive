@@ -89,11 +89,11 @@ class TestArchiveIncompleteGuard(unittest.TestCase):
     def _register_asset_and_job(self, shape, iter_n=10):
         host_dir = f"{BASE_DIR}-{shape}-{self.tag}"
         info = make_fake_checkpoint(host_dir, shape, iter_n=iter_n)
-        asset_id = f"e2e-ckpt-{shape}-{self.tag}"
+        asset_id = str(uuid.uuid4())   # docs/02 §2.7：asset_id 必须客户端生成 UUID4
         rec = {"type": "asset.register", "record_id": str(uuid.uuid4()), "seq": 1,
                "ts": F.iso(F.ms()), "ts_unix_ms": F.ms(), "mono_ns": time.monotonic_ns(),
                "stream": "asset", "asset_id": asset_id, "node_id": self.node,
-               "kind": "checkpoint", "name": f"iter_{iter_n:07d}", "step": iter_n,
+               "kind": "checkpoint.dcp", "name": f"iter_{iter_n:07d}", "step": iter_n,
                "path": info["dir"],
                "location": {"storage": "local", "root": host_dir, "node_id": self.node},
                "size_bytes": 0, "file_count": info["shards"] + 1, "format": "dcp"}

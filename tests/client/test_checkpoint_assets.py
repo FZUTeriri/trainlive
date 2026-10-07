@@ -126,34 +126,75 @@ def test_dir_manifest_missing_path(tmp_path):
     assert m["exists"] is False and m["file_count"] is None
 
 
-def test_classify_storage_nfs(tmp_path):
+def _fake_mounts(tmp_path, lines):
     root = tmp_path / "fakeroot"
-    (root / "proc").mkdir(parents=True)
-    (root / "proc/mounts").write_text(
-        "overlay / overlay rw 0 0\n"
-        "172.16.8.100:/AI_space/x /home nfs4 rw,hard 0 0\n"
-        "172.16.8.211:/openclaw_share /share nfs4 rw 0 0\n")
-    st = A.classify_storage("/home/finetune_qwen3_6_35B_4x/save_path/chemcot",
-                            root=str(root))
-    assert st["storage"] == "nfs:172.16.8.100"
-    assert st["fstype"] == "nfs4" and st["mount_point"] == "/home"
-    st2 = A.classify_storage("/share/users/liangzhu/x", root=str(root))
-    assert st2["storage"] == "nfs:172.16.8.211"
-    st3 = A.classify_storage("/var/tmp/x", root=str(root))
-    assert st3["storage"] == "overlay" or st3["storage"] == "unknown"
+    (root / "proc").mkdir(parents=True, exist_ok=True)
+    (root / "proc/mounts").write_text("\n".join(lines) + "\n")
+    return str(root)
+
+
+def test_classify_storage_shape_has_node_id_f17(tmp_path):
+    """F17：location 必须是结构化 dict，且 node_id/storage 都是字符串。"""
+    root = _fake_mounts(tmp_path, [
+        "overlay / overlay rw 0 0",
+        "172.16.8.100:/AI_space/ai-storage/ai-prod/platform/hzl_train/home-train-cp0 "
+        "/home nfs4 rw,hard 0 0",
+    ])
+    loc = A.classify_storage("/home/finetune_qwen3_6_35B_4x/save_path/chemcot",
+                             node_id="cp0", root=root)
+    assert loc["node_id"] == "cp0"
+    assert loc["storage"] == "nfs"
+    assert loc["server"] == "172.16.8.100"
+    assert loc["export"] == ("/AI_space/ai-storage/ai-prod/platform/hzl_train/"
+                             "home-train-cp0")
+    assert loc["mount_point"] == "/home"
+    assert loc["fstype"] == "nfs4"
+    assert loc["real_path"].endswith("chemcot")
+
+
+@pytest.mark.parametrize("fstype,source,expected", [
+    ("nfs4", "172.16.8.100:/AI_space/x", "nfs"),
+    ("ext4", "/dev/sda1", "host-disk"),
+    ("xfs", "/dev/nvme0n1p1", "host-disk"),
+    ("overlay", "overlay", "container-local-disk"),
+    ("tmpfs", "tmpfs", "tmpfs"),
+    ("none", "/host/path", "bind"),
+])
+def test_classify_storage_word_list(tmp_path, fstype, source, expected):
+    root = _fake_mounts(tmp_path, ["%s /data %s rw 0 0" % (source, fstype)])
+    loc = A.classify_storage("/data/ckpt", node_id="cp0", root=root)
+    assert loc["storage"] == expected
+    assert loc["node_id"] == "cp0"
+    assert isinstance(loc["storage"], str)
+
+
+def test_classify_storage_root_overlay_is_container_local(tmp_path):
+    """根挂载 "/" 的 overlay 必须识别为 container-local-disk（前缀匹配曾写成 "//"）。"""
+    root = _fake_mounts(tmp_path, ["overlay / overlay rw 0 0"])
+    loc = A.classify_storage("/tmp/tlverify/save_path/iter_0000006", node_id="cp0",
+                             root=root)
+    assert loc["storage"] == "container-local-disk"
+    assert loc["mount_point"] == "/"
+
+
+def test_classify_storage_unknown_when_no_mounts(tmp_path):
+    root = _fake_mounts(tmp_path, [])
+    loc = A.classify_storage("/nowhere/x", node_id="cp0", root=root)
+    assert loc["node_id"] == "cp0" and loc["storage"] == "unknown"
 
 
 def test_register_checkpoint_fields_bundle(tmp_path):
     root = str(tmp_path / "save_path")
     os.makedirs(root)
     _make_ckpt(root, 7, tracker=7)
-    info = A.register_checkpoint_fields(root, 7)
+    info = A.register_checkpoint_fields(root, 7, node_id="cp0")
     assert info["ready"] is True
     assert info["name"] == "iter_0000007"
     assert info["file_count"] == 129
     assert info["format"] == "dcp"
     assert info["manifest_sha256"]
     assert info["location"]["storage"]
+    assert info["location"]["node_id"] == "cp0"        # F17
 
 
 def test_tracker_reader_tolerates_junk(tmp_path):

@@ -39,14 +39,22 @@ def _builders():
             sample_duration_ms=1.0, partial=False, cards=[R.card(card_id=0)],
             host={}), "hw"),
         ("sys.snapshot", lambda: R.sys_snapshot(
-            seq=7, node_id="cp0", host={}, accelerator={}, software={}), "sys"),
+            seq=7, node_id="cp0",
+            host={"hostname": "cp0-train-01", "os": "openEuler 24.03 LTS-SP3",
+                  "arch": "aarch64", "cpu_cores": 192, "mem_total_mb": 1048576.0},
+            accelerator={"vendor": "Huawei", "model": "Ascend 910B4", "count": 8},
+            software={"cann_version": "9.1.0", "python": "3.11.15"}), "sys"),
         ("asset.register", lambda: R.asset_register(
             seq=8, asset_id=None, kind="checkpoint.dcp", name="n", path="/p",
-            location={}, size_bytes=1, file_count=1, largest_file_bytes=1,
-            manifest_sha256="ab"), "asset"),
+            location={"node_id": "cp0", "storage": "nfs", "server": "172.16.8.100",
+                      "export": "/AI_space/x", "mount_point": "/home",
+                      "fstype": "nfs4", "real_path": "/p"},
+            size_bytes=1, file_count=1, largest_file_bytes=1,
+            manifest_sha256="a" * 64), "asset"),
         ("dataset.register", lambda: R.dataset_register(
             seq=9, dataset_id=None, name="d", role="train", fmt="json", path="/d",
-            location={}), "dataset"),
+            location={"node_id": "cp0", "storage": "container-local-disk"},
+            sha256="b" * 64, size_bytes=1024, file_count=1, num_samples=64), "dataset"),
     ]
 
 
@@ -71,7 +79,14 @@ def test_every_record_satisfies_base_contract(name, builder, stream):
     assert rec.get("type") == name, "%s type=%r" % (name, rec.get("type"))
     assert rec.get("stream") == stream, "%s stream=%r 期望 %r" % (
         name, rec.get("stream"), stream)
-    # 5) 必须能严格序列化（服务端不接受 NaN/Infinity）
+    # 5) F17：asset/dataset 的 location 必须含 node_id 与 storage 两个字符串
+    if name in ("asset.register", "dataset.register"):
+        loc = rec.get("location") or {}
+        assert isinstance(loc.get("node_id"), str) and loc["node_id"], \
+            "%s.location.node_id 缺失（F17：服务端会整批 400）" % name
+        assert isinstance(loc.get("storage"), str) and loc["storage"], \
+            "%s.location.storage 缺失" % name
+    # 6) 必须能严格序列化（服务端不接受 NaN/Infinity）
     from trainlive.parser import json_dumps_strict
     json_dumps_strict(rec)
 

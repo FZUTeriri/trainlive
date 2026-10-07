@@ -185,7 +185,8 @@ def test_hw_batch_size_respected(tmp_path):
     for i in range(1, 8):
         p.submit(R.hw_sample(seq=p.next_seq("hw"), node_id="cp0", sample_seq=i,
                              interval_s=5.0, sample_duration_ms=1.0, partial=False,
-                             cards=[]))
+                             cards=[R.card(card_id=0, util_pct=50,
+                                           hbm_used_mb=1, hbm_total_mb=2)]))
     p.flush(timeout_s=2.0)
     envs = _read_envelopes(p.wal)
     sizes = sorted(len(e["records"]) for e in envs)
@@ -239,7 +240,7 @@ def test_p1_p2_drop_when_full_and_count(tmp_path):
     for i in range(5):
         p.submit(R.hw_sample(seq=p.next_seq("hw"), node_id="cp0", sample_seq=i,
                              interval_s=5.0, sample_duration_ms=1.0, partial=False,
-                             cards=[]))
+                             cards=[R.card(card_id=0, util_pct=50)]))
     assert p.counters.get("queue_full_p1") >= 1
     assert p.counters.get("queue_full_p2") >= 1
     assert p.counters.get("records_dropped_total") >= 2

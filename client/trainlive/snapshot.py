@@ -198,6 +198,16 @@ def collect_snapshot(*, node_id: str, identity: Any = None, collector: Any = Non
 
     accel = {"vendor": "Huawei", "model": None, "soc": "ascend910b",
              "count": card_count, "hbm_total_mb_per_card": None, "npu_smi_path": None}
+    if accel["count"] is None:
+        # 无 npu-smi（如 --no-hw）时用 /dev/davinci* 数卡：这是**真实证据**，不是猜
+        try:
+            ids = [int(n[len("davinci"):]) for n in os.listdir(os.path.join(root, "dev"))
+                   if n.startswith("davinci") and n[len("davinci"):].isdigit()]
+            if ids:
+                accel["count"] = len(ids)
+                warns.append("accelerator.count 由 /dev/davinci* 推断（%d 张）" % len(ids))
+        except Exception:
+            pass
     if collector is not None:
         try:
             info = collector.accelerator_info()

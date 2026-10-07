@@ -568,6 +568,9 @@ class NpuCollector:
         cards = parse_watch(text, spec)
         if not cards and text.strip():
             self._fail("watch 输出未解析出任何卡（格式变化？）")
+        if self.logger:
+            self.logger.debug("T2 watch：%d 卡 %.0fms 读入 %d 行（长驻命令已终止）"
+                              % (len(cards), ms, len(text.splitlines())))
         return cards, ms
 
     # ------------------------------------------------------------------
@@ -663,6 +666,8 @@ class NpuCollector:
             self._fail("info 输出未解析出任何卡（表格格式变化？）")
             return {}, ms
         self.card_ids = sorted(cards.keys())
+        if self.logger:
+            self.logger.debug("T1 npu-smi info：%d 卡 %.0fms" % (len(cards), ms))
         return cards, ms
 
     def sample_usages(self, card_ids: list) -> tuple:
@@ -680,7 +685,11 @@ class NpuCollector:
                 self._fail("usages -i %s 输出未解析" % cid)
                 continue
             out_map[cid] = fields
-        return out_map, (time.monotonic() - t0) * 1000.0
+        dt = (time.monotonic() - t0) * 1000.0
+        if self.logger:
+            self.logger.debug("T3 usages：%d 卡 %.0fms（%.0fms/卡）"
+                              % (len(out_map), dt, dt / max(1, len(card_ids))))
+        return out_map, dt
 
     # ------------------------------------------------------------------
     def _usages_target_cards(self) -> list:
@@ -789,12 +798,20 @@ class NpuCollector:
                 power_watts=f.get("power_watts"),
                 freq_mhz=None,
             ))
+        host = self.host.sample(self.buffer_dir)
+        duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        if self.logger:
+            self.logger.debug(
+                "hw 采样：%d 卡 partial=%s 缺字段卡数=%d 耗时=%.0fms 本tick刷新=%s "
+                "（T2缓存 %d 卡 / T3缓存 %d 卡）"
+                % (len(cards), bool(missing), missing, duration_ms, refreshed_watch,
+                   len(self._watch_cache), len(self._usages_cache)))
         return {
             "cards": cards,
-            "host": self.host.sample(self.buffer_dir),
+            "host": host,
             # partial = 本次采样存在缺失字段（T2/T3 未覆盖或调用失败），缺失项为 null
             "partial": bool(missing),
-            "sample_duration_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "sample_duration_ms": duration_ms,
             "watch_refreshed": refreshed_watch,
             "available": True,
         }

@@ -81,8 +81,13 @@ def test_import_mode_api_roundtrip(tmp_cfg, mock_server, tmp_path):
         assert _wait(lambda: len(srv.records_of_type("asset.register")) == 1)
         dsrec = srv.records_of_type("dataset.register")[0]
         assert dsrec["num_samples"] == 2 and dsrec["role"] == "train"
-        dsrec["schema"]["sample_scanned"] == 1
         assert dsrec["sha256"]
+        # F17：location 必须带 node_id（缺了服务端会整批 400）
+        assert dsrec["location"]["node_id"] == "cp0"
+        assert isinstance(dsrec["location"]["storage"], str)
+        asset = srv.records_of_type("asset.register")[0]
+        assert asset["location"]["node_id"] == "cp0", "F17：asset.location.node_id 必填"
+        assert isinstance(asset["location"]["storage"], str)
     finally:
         run.finish("finished", exit_code=0)
         assert _wait(lambda: srv.finishes, 5.0)
@@ -278,3 +283,53 @@ def test_apply_hints_does_not_lower_below_user_config(tmp_cfg):
     assert rt.cfg.hw_interval_s == 20.0, "hint 不得把间隔压到用户配置以下"
     rt._apply_hints({"hw_interval_s": 30})
     assert rt.cfg.hw_interval_s == 30.0
+
+
+# ---------------------------------------------------------------------------
+# 毒丸防护：宁可本地不登记，也不要把会被服务端整批 400 的记录塞进批次
+# ---------------------------------------------------------------------------
+
+def test_register_dataset_without_sha256_is_skipped(tmp_cfg, mock_server, tmp_path,
+                                                    monkeypatch):
+    srv = mock_server()
+    run = _init_direct(tmp_cfg(server=srv.url))
+    try:
+        big = tmp_path / "huge.jsonl"
+        big.write_text('{"a":1}\n')
+        # 模拟"超大文件算不出 sha256"（HASH_MAX_BYTES 之外）
+        from trainlive import datasets as DS
+        monkeypatch.setattr(DS, "file_sha256", lambda *a, **k: None)
+        assert run.register_dataset("huge", str(big), role="train") is None
+        assert run._rt.counters.get("dataset_skipped_no_sha256_total") == 1
+        time.sleep(0.3)
+        assert srv.records_of_type("dataset.register") == []
+    finally:
+        run.finish("finished")
+
+
+def test_register_asset_missing_path_is_skipped(tmp_cfg, mock_server):
+    srv = mock_server()
+    run = _init_direct(tmp_cfg(server=srv.url))
+    try:
+        assert run.register_asset("checkpoint.dcp", "/nonexistent/iter_0000001") is None
+        assert run._rt.counters.get("asset_skipped_missing_path_total") == 1
+        time.sleep(0.3)
+        assert srv.records_of_type("asset.register") == []
+    finally:
+        run.finish("finished")
+
+
+# ---------------------------------------------------------------------------
+# 断网重放：复用持久化的 client_run_id（补发数据必须落到同一个 run）
+# ---------------------------------------------------------------------------
+
+def test_client_run_id_is_reused_across_restarts(tmp_cfg):
+    from trainlive.buffer import WalBuffer
+    from trainlive.runtime import Runtime
+    cfg = tmp_cfg(server="http://127.0.0.1:1", hw_enabled=False)
+    rt1 = Runtime(cfg, role="sidecar")
+    first = rt1.client_run_id
+    rt1._save_state()
+    # 同一个 buffer 目录重新起一个 Runtime（模拟进程重启/断网恢复）
+    rt2 = Runtime(cfg, role="sidecar")
+    assert rt2.client_run_id == first, "重启后必须复用 client_run_id（否则补发进另一个 run）"

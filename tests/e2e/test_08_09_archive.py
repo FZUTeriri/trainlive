@@ -24,6 +24,17 @@ from lib import fixtures as F  # noqa: E402
 from lib import archive_agent, live, procs, target  # noqa: E402
 
 HOST = "cpu75"
+# 服务端白名单是**容器内路径** /archive/artifacts（compose 把宿主
+# /share/users/liangzhu/trainlive-archive 挂到容器 /archive）；
+# agent 跑在宿主上，读目标文件时必须把 /archive 映射回宿主根。
+# 注：docs/03 §5 写的默认白名单是宿主路径 —— 属文档/部署口径差异，见报告"发现的问题"。
+TARGET_ROOT_CONTAINER = os.environ.get("TL_ARCHIVE_ROOT_CONTAINER", "/archive/artifacts")
+TARGET_ROOT_HOST = os.environ.get("TL_ARCHIVE_ROOT",
+                                  "/share/users/liangzhu/trainlive-archive/artifacts")
+
+
+def host_path(container_path):
+    return container_path.replace("/archive", "/share/users/liangzhu/trainlive-archive", 1)
 
 
 def sh(cmd, timeout=300):
@@ -74,12 +85,12 @@ class TestArchiveEndToEnd(unittest.TestCase):
                       f"paste -sd+ | bc")[1].strip() or 0)
         procs.dump("item8-source-stat.txt", f"{out}\napparent={app}\nunique_inode_bytes={uniq}")
 
-        asset_id = f"e2e-hl-{self.tag}"
+        asset_id = str(uuid.uuid4())   # docs/02 §2.7：UUID4
         run_id, _ = live.create_run(project="e2e-archive", node_id=self.node)
         rec = {"type": "asset.register", "record_id": str(uuid.uuid4()), "seq": 1,
                "ts": F.iso(F.ms()), "ts_unix_ms": F.ms(), "mono_ns": time.monotonic_ns(),
                "stream": "asset", "asset_id": asset_id, "node_id": self.node,
-               "kind": "checkpoint", "name": f"hl-{self.tag}", "step": None, "path": src,
+               "kind": "checkpoint.dcp", "name": f"hl-{self.tag}", "step": None, "path": src,
                "location": {"storage": "local", "root": src, "node_id": self.node},
                "size_bytes": app, "file_count": 3, "format": "dcp"}
         env = F.envelope([rec], batch_id=str(uuid.uuid4()), stream="asset", node_id=self.node)
@@ -88,9 +99,7 @@ class TestArchiveEndToEnd(unittest.TestCase):
 
         jr = live.post_json("/api/v1/archive/jobs",
                             {"asset_id": asset_id, "verify": "manifest", "delete_source": False,
-                             "target_root": os.environ.get(
-                                 "TL_ARCHIVE_ROOT",
-                                 "/share/users/liangzhu/trainlive-archive/artifacts")},
+                             "target_root": TARGET_ROOT_CONTAINER},
                             token=self.token)
         procs.dump_json("item8-m1.json", {"status": jr.status, "body": jr.text[:600]})
         self.assertIn(jr.status, (200, 201), f"M1 失败: {jr.status} {jr.text[:300]}")
@@ -109,8 +118,13 @@ class TestArchiveEndToEnd(unittest.TestCase):
         procs.dump_json("item8-job.json", body)
         self.assertIn(state, ("archived", "done"), f"归档未完成: state={state} {json.dumps(body, ensure_ascii=False)[:400]}")
 
-        target_path = body.get("target_path")
-        self.assertTrue(target_path, "作业未返回 target_path")
+        target_container = body.get("target_path")
+        self.assertTrue(target_container, "作业未返回 target_path")
+        self.assertTrue(target_container.startswith("/archive"),
+                        f"target_path 应为容器内路径，实际 {target_container}")
+        target_path = host_path(target_container)
+        procs.dump("item8-paths.txt",
+                   f"target_path(容器)={target_container}\ntarget_path(宿主)={target_path}")
         # 源目录必须仍在（delete_source 默认 false）
         rc, out = sh(f"test -e {src} && echo SOURCE_PRESENT || echo SOURCE_GONE")
         self.assertIn("SOURCE_PRESENT", out, "delete_source=false 却删了源目录")
@@ -146,11 +160,11 @@ class TestArchiveEndToEnd(unittest.TestCase):
     def test_insufficient_space_returns_409_and_no_job(self):
         """容量闸门：构造 needed_bytes 巨大的归档请求 → 409 且作业数不增加。"""
         run_id, _ = live.create_run(project="e2e-space-gate", node_id=self.node)
-        asset_id = f"e2e-big-{self.tag}"
+        asset_id = str(uuid.uuid4())   # docs/02 §2.7：UUID4
         rec = {"type": "asset.register", "record_id": str(uuid.uuid4()), "seq": 1,
                "ts": F.iso(F.ms()), "ts_unix_ms": F.ms(), "mono_ns": time.monotonic_ns(),
                "stream": "asset", "asset_id": asset_id, "node_id": self.node,
-               "kind": "checkpoint", "name": "huge", "step": 1,
+               "kind": "checkpoint.dcp", "name": "huge", "step": 1,
                "path": f"/tmp/tl-e2e-nonexistent-{self.tag}",
                "location": {"storage": "local", "node_id": self.node},
                "size_bytes": 900 * 1024 ** 4,  # 900 TiB，必然超出配额

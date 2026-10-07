@@ -339,6 +339,10 @@ class Pipeline:
 
     def _write_one(self, stream: str, recs: list) -> Optional[str]:
         from .records import envelope            # 局部导入避免环
+        # --- 客户端预检：服务端是"整批拒绝"语义，一条毒丸会带走同批所有好数据 ---
+        recs, rejected = _preflight_filter(recs, self.counters, self.logger)
+        if not recs:
+            return None
         seqs = [int(r.get("seq", 0)) for r in recs]
         batch_id = None
         try:
@@ -376,6 +380,12 @@ class Pipeline:
             return None
         self.counters.inc("batches_written_total")
         self.counters.inc("records_written_total", len(recs))
+        if self.logger:
+            self.logger.debug("批落 WAL: stream=%s records=%d bytes=%d seq=%d..%d "
+                              "batch_id=%s replay=%s"
+                              % (stream, len(recs), len(payload),
+                                 min(seqs) if seqs else 0, max(seqs) if seqs else 0,
+                                 batch_id, env.get("is_replay")))
         if self.on_batch:
             try:
                 self.on_batch(stream, {"batch_id": batch_id, "records": len(recs),
@@ -457,6 +467,35 @@ class Pipeline:
         if t is not None:
             t.join(timeout=max(0.0, float(timeout_s)))
         return not (t is not None and t.is_alive())
+
+
+def _preflight_filter(recs: list, counters: "Counters", logger: Any) -> tuple:
+    """过滤掉服务端一定会拒的记录（只计数+告警，不让它进批）。
+
+    返回 (合格记录, 被拒列表)。异常全部吞掉：预检本身绝不能成为故障点。
+    """
+    try:
+        from . import preflight
+    except Exception:
+        return recs, []
+    good: list = []
+    bad: list = []
+    for rec in recs:
+        ok, reason = preflight.check(rec)
+        if ok:
+            good.append(rec)
+        else:
+            bad.append({"type": rec.get("type"), "reason": reason,
+                        "record_id": rec.get("record_id")})
+    if bad:
+        counters.inc("preflight_rejected_total", len(bad))
+        for item in bad:
+            counters.inc("preflight_rejected_%s" % str(item["type"]).replace(".", "_"))
+        if logger:
+            for item in bad[:5]:
+                logger.warn("预检拒绝记录（不入批，避免整批 400）：type=%s reason=%s id=%s"
+                            % (item["type"], item["reason"], item["record_id"]))
+    return good, bad
 
 
 def _gzip(blob: bytes, level: int = 6) -> bytes:

@@ -111,6 +111,9 @@ class WalBuffer:
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp_path, dst)
+            if self.logger:
+                self.logger.debug("WAL enqueue: %s (%d B, stream=%s, seq=%d)"
+                                  % (os.path.basename(dst), len(blob), stream, seq_lo))
             return dst
         except Exception as exc:                       # noqa: BLE001
             self.last_error = "%s: %s" % (type(exc).__name__, exc)
@@ -148,6 +151,8 @@ class WalBuffer:
         dst = os.path.join(self.inflight_dir, os.path.basename(path))
         try:
             os.replace(path, dst)
+            if self.logger:
+                self.logger.debug("WAL lease: %s → inflight" % os.path.basename(dst))
             return dst
         except FileNotFoundError:
             return None
@@ -159,6 +164,8 @@ class WalBuffer:
             return False
         try:
             os.unlink(leased)
+            if self.logger:
+                self.logger.debug("WAL ack: %s 已确认并删除" % os.path.basename(leased))
             return True
         except Exception:
             return False
@@ -177,6 +184,9 @@ class WalBuffer:
         dst = os.path.join(self.pending_dir, new_base)
         try:
             os.replace(leased, dst)
+            if self.logger:
+                self.logger.debug("WAL nack: %s → pending(attempts=%d)"
+                                  % (os.path.basename(dst), attempts))
             return dst
         except Exception:
             return None
@@ -191,6 +201,8 @@ class WalBuffer:
             os.replace(leased, dst)
             self.counters["buffer_dead_total"] = \
                 self.counters.get("buffer_dead_total", 0) + 1
+            if self.logger:
+                self.logger.debug("WAL bury: %s → dead/（%s）" % (base, reason))
             if self.logger:
                 self.logger.warn("批次移入 dead/（%s）: %s" % (reason or "http_4xx", base))
             return True

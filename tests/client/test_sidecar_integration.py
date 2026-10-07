@@ -138,7 +138,9 @@ def test_sidecar_end_to_end_counts_match_log_lines(tmp_path, mock_server):
         assert asset["size_bytes"] > 0
         assert asset["keep"] is True
         assert asset["archive"]["state"] == "none"
-        assert asset["location"]["storage"]
+        # F17：location.node_id 必填（真机曾因缺它被服务端整批拒收）
+        assert asset["location"]["node_id"] == "cp0"
+        assert isinstance(asset["location"]["storage"], str) and asset["location"]["storage"]
 
         # --- run.register 的配置摘要（F14：UI 靠 val_interval 判断是否启用验证）---
         # run.register 走 A2 `POST /api/v1/runs`（单条记录），不在 batches 里

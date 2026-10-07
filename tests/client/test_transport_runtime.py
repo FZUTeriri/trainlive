@@ -42,13 +42,15 @@ def test_register_then_batches_with_bearer_and_gzip(tmp_cfg, mock_server, tmp_pa
         for i in range(1, 4):
             rt.submit_metrics(i, {"train/loss": 1.0 / i})
         assert wait_until(lambda: len(srv.records_of_type("metrics")) >= 3)
-        # 注册端点被调用，且带上 Bearer
+        # 注册端点被调用，且带上 Bearer（注册与批次是两条独立请求，分别等待）
+        assert wait_until(lambda: srv.find(lambda r: r["path"] == "/api/v1/runs")
+                          is not None, 10.0), "run.register 未送达"
         reg = srv.find(lambda r: r["path"] == "/api/v1/runs")
-        assert reg is not None
         assert reg["headers"]["authorization"] == "Bearer tok-abc"
         # 批次带 gzip 与 X-TL-* 头
+        assert wait_until(lambda: srv.find(lambda r: r["path"].endswith("/batches"))
+                          is not None, 10.0), "批次未送达"
         batch = srv.find(lambda r: r["path"].endswith("/batches"))
-        assert batch is not None
         assert batch["headers"].get("content-encoding") == "gzip"
         assert batch["headers"]["x-tl-schema"] == "1.0"
         assert batch["headers"]["x-tl-node"] == "cp0"
@@ -182,7 +184,8 @@ def test_crash_recovery_moves_inflight_to_pending(tmp_cfg, mock_server):
     env = R.envelope(session_id="s", node_id="cp0", stream="hw",
                      records=[R.hw_sample(seq=1, node_id="cp0", sample_seq=1,
                                           interval_s=5.0, sample_duration_ms=1.0,
-                                          partial=False, cards=[])],
+                                          partial=False,
+                                          cards=[R.card(card_id=0, util_pct=50)])],
                      seq_lo=1, seq_hi=1)
     p = wal.write_batch("hw", 1, env["batch_id"], gzip.compress(json.dumps(env).encode()))
     wal.lease(p)                                  # 模拟"发到一半崩了"
