@@ -151,6 +151,18 @@ app.include_router(pages.router)
 `O3 POST /api/v1/nodes`（管理员，返回一次性明文 token）· `O4 POST /api/v1/nodes/{node_id}/rotate-token` ·
 `O5 GET /api/v1/retention/policy` · `O6 POST /api/v1/admin/retention/run`
 
+**节点侧归档通道（v1.3 冻结，**安全边界**）**
+节点 agent **不得持有 UI 的 basic-auth 口令**（共享人类凭据落到训练节点、且无法按节点吊销）。因此节点侧归档全部走 **Bearer（`require_node`）且豁免 basic auth**：
+`POST /api/v1/archive/lease`（**v1.3 新增**，节点原子领取一个 queued 作业；响应含作业全量 + `resume.files[{relpath,bytes_done,done}]` + `lease_token`；无作业时 `{"job":null}`）·
+`PUT /api/v1/archive/jobs/{job_id}/files`（Bearer）· `POST .../files/finalize`（Bearer）·
+`POST .../progress`（Bearer）· `POST .../complete`（Bearer）· `POST /api/v1/runs/{run_id}/blobs`（Bearer）
+**M2 `GET /archive/jobs` 与 M3 `GET /archive/jobs/{job_id}` 保持 basic auth（仅 UI/运维使用）** —— 因为服务端当前对这两个端点**没有** Bearer 校验，豁免即等于公开。节点 agent 改为完全不调用 M2/M3。
+
+**`PUT /archive/jobs/{job_id}/files` 的三个必需语义（v1.3）**
+1. **`link_to=<relpath>`**：同 inode 组的非首个成员用空体 PUT + `link_to`，服务端校验源文件已在本 job 内定稿且路径合法后 `os.link` 还原硬链接，返回 `{"linked":true,"done":true}`。**没有它，F5 的"实际传输 < apparent size"验收不成立。**
+2. **`probe=1`**：空体 PUT 只做**非破坏性探针**，返回 `{"next_offset":<已收字节>,"done":<bool>}`，**绝不 `wb` 截断 `.part`**（现状空体 PUT 会截断，属破坏性写）。
+3. **偏移不匹配必须 `409 offset_mismatch`** 并返回 `expected_offset`；**禁止静默截断重写**（会导致"文件只剩尾巴"的坏数据）。
+
 **实现期追加端点（v1.2 追认，全部要求 `X-TL-Admin-Token`，且**不得返回任何凭据/DSN/口令**）**
 `GET /api/v1/time`（与 A1 对偶，只回时间）· `GET /api/v1/schema`（契约元信息）·
 `POST /api/v1/admin/migrate`（执行迁移，部署/测试便利）· `GET /api/v1/admin/db`（仅返回 DB 大小、PG 版本串、各表行数——**已 review 确认不含凭据**）·
@@ -183,6 +195,9 @@ app.include_router(pages.router)
 3. 只有 Lead 能改本文件。**禁止**实现方"先改代码再补文档"。
 
 ## 修订记录
+- `v1.3` 2026-10-08 Lead：冻结**节点侧归档通道与安全边界** —— 新增 `POST /api/v1/archive/lease`（Bearer、豁免 basic auth、响应含逐文件续传状态）；
+  节点 agent **禁止持有 UI 口令**（拒绝 `--basic-auth-file` 方案）；M2/M3 保持 basic auth（服务端对它们没有 Bearer 校验，豁免即等于公开）；
+  `PUT .../files` 必须支持 `link_to`（硬链接还原，F5 验收前提）、`probe=1`（非破坏性探针）、偏移不匹配返回 `409 offset_mismatch`（禁止静默截断）。
 - `v1.2` 2026-10-08 Lead：追认实现期追加的 8 个端点（含 `/admin/*`，全部要求 admin token；已 review `GET /admin/db` 仅返回大小/版本/行数、不含凭据）；澄清 `docs/02` §8.4 的"原始 30 天"**以 §6 的 90 天为准**；契约一致性比对结果：端点/store 签名**缺失 0**（verifier 独立出具）。
  2026-10-08 Lead：CP0 补测后修订。**F3 由"两层"改为"三级通道"**（`-t usages` 无法一次出全卡，改用 `npu-smi info watch -s ptaicmbnu` 取全卡利用率，且 watch 必须读满即杀）；新增 **F13**（checkpoint 归档完成判据：`latest_checkpointed_iteration.txt` ≥ N 且 `.metadata` + 128 分片齐全，**只看目录存在是错的**）、**F14**（val loss 由 `val_interval: 0` 关闭，格式为 `%.6E` 大写 E，UI 须显示"未启用验证"）、**F15**（CP0→cpu75 ssh 不通、4 个 pip 源全不可达 → 只能 HTTPS + 严格零依赖）、**F16**（iteration 行 30/30 全来自 Rank0）。
 - `v1.0` 2026-10-08 Lead：首次冻结（含 F1–F12 实机修正、store.py 接口、页面路由映射、保留策略）。
