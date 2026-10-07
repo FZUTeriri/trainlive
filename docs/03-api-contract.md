@@ -47,6 +47,7 @@
 | **F13 checkpoint 归档完成判据**（**v1.1 新增，正确性关键**） | MindSpeed-MM 的 DCP 落盘顺序：分片写入 → **rank0 覆盖写 `<save_root>/latest_checkpointed_iteration.txt`** → 打印日志 `Saved checkpoint to <dir>`。**没有 `_SUCCESS` 之类标记文件**。因此归档作业**必须**用"**判据**"确认可搬：`latest_checkpointed_iteration.txt` 的值 **≥ N** 且 `iter_N/.metadata` 与 **128 个分片**齐全。**只看"目录存在"是错的**（会搬到写了一半的 checkpoint）。日志行的出现时刻**晚于** tracker 写入，可作即时事件但不可作为唯一判据 | cp0-recon §7.9 |
 | **F14 val loss 的真实语义**（**v1.1 新增**） | val loss **存在**，被配置项 **`val_interval: 0`** 关闭（`val_dataset_param` 已配好，改成 >0 即启用，**无需改源码**）。真实格式为**独立一行、仅 Rank0**：`** validation after iteration N ** \| validation steps: S \| validation loss: 1.234567E-01 \|`（`%.6E`，**大写 E**）。触发条件 `val_interval>0 and val_dataloader and iteration % val_interval == 0`。**UI 对 `val_interval=0` 的 run 必须显示"未启用验证"**，而不是"无数据"或空曲线。**`run.register.config.key_params` 白名单必须至少包含**：`val_interval`、`train_iters`、`global_batch_size`、`lr`、`min_lr`、`lr_decay_style`、`weight_decay`、`seq_length`（UI 的"是否启用验证"与超参面板直接依赖这些键） | cp0-recon §7.2 |
 | **F15 CP0 归档只能走 HTTPS**（**v1.1 新增**） | 实测 CP0 → cpu75 **ssh 免密不通**（publickey 无，两个账号均 Permission denied）→ 归档确认只能走**模式③ 节点侧 agent HTTPS 分块上传**（F4 的主路径判断被独立证实）。另：CP0 上 **4 个 pip 源全部不可达**（DNS 正常、出站阻断）→ 客户端**绝对零依赖**是硬要求，不是偏好 | cp0-recon §7.5/§7.6 |
+| **F17 `asset.register.location` 形状**（**v1.4 新增**，真机 E2E 发现资产登记被整批拒收） | 服务端要求 `location` 是对象且**必须含 `node_id`（str）与 `storage`（str）**；`storage` **不是封闭枚举**（服务端只校验是字符串），但请使用**推荐词表**：`container-local-disk` / `host-disk` / `nfs` / `object-store`（本环境节点 `/home` 是 `172.16.8.100:/AI_space/...`，属 `nfs`）。NFS 细节放**专用字段**而不是塞进 `storage`：`server`（如 `172.16.8.100`）、`export`（如 `/AI_space/ai-storage/...`）、`mount_point`、`fstype`、`real_path`。**服务端必须忽略未知字段**（§2.0 前向兼容规则）——本次 `real_path` 被正确忽略，问题只在缺 `node_id` |
 | **F16 iteration 行来源** | 实测 **30/30 条 iteration 行全部来自 Rank0** → 客户端**不需要**做多 rank 去重（`flock` 选主仍保留，用于"多个 sidecar 误启动"的兜底） | cp0-recon §7.3 |
 
 ---
@@ -195,6 +196,8 @@ app.include_router(pages.router)
 3. 只有 Lead 能改本文件。**禁止**实现方"先改代码再补文档"。
 
 ## 修订记录
+- `v1.4` 2026-10-08 Lead：新增 **F17** —— `asset.register.location` 必须含 `node_id`；`storage` 为**开放字符串**（推荐词表 `container-local-disk`/`host-disk`/`nfs`/`object-store`），NFS 的 server/export 放专用字段。
+  背景：真机 E2E 中客户端 `location` 缺 `node_id` → 资产登记被 `invalid_schema` 整批拒收（一键存档链路断），而 `real_path` 被正确忽略（证明前向兼容规则生效）。
 - `v1.3` 2026-10-08 Lead：冻结**节点侧归档通道与安全边界** —— 新增 `POST /api/v1/archive/lease`（Bearer、豁免 basic auth、响应含逐文件续传状态）；
   节点 agent **禁止持有 UI 口令**（拒绝 `--basic-auth-file` 方案）；M2/M3 保持 basic auth（服务端对它们没有 Bearer 校验，豁免即等于公开）；
   `PUT .../files` 必须支持 `link_to`（硬链接还原，F5 验收前提）、`probe=1`（非破坏性探针）、偏移不匹配返回 `409 offset_mismatch`（禁止静默截断）。
