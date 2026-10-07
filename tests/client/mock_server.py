@@ -97,6 +97,12 @@ class _Handler(BaseHTTPRequestHandler):
         self._record(body)
         mode = srv.state["mode"]                                # type: ignore[attr-defined]
         path = urlparse(self.path).path
+        if (srv.state["require_auth"] and path.startswith("/api/v1")     # type: ignore
+                and path != "/api/v1/time"):
+            if not (self.headers.get("Authorization") or "").startswith("Bearer "):
+                self._send_json(401, {"error": {"code": "unauthorized",
+                                                "message": "Bearer token required"}})
+                return
 
         if mode == "close":
             try:
@@ -218,13 +224,15 @@ class MockHTTPServer:
                  tls: bool = False, certfile: Optional[str] = None,
                  keyfile: Optional[str] = None, run_id: str = "run-00000000-0000-4000-8000-000000000001",
                  reject_index: Optional[int] = None,
-                 hint_hw_interval: Optional[float] = None):
+                 hint_hw_interval: Optional[float] = None,
+                 require_auth: bool = False):
         self.state = {
             "mode": mode,
             "delay_s": float(delay_s),
             "run_id": run_id,
             "reject_index": reject_index,
             "hint_hw_interval": hint_hw_interval,
+            "require_auth": bool(require_auth),   # 镜像 nginx：/api/v1/* 需 Bearer（/time 豁免）
         }
         self.tls = tls
         self.port = port or free_port()

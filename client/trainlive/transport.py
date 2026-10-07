@@ -182,7 +182,9 @@ class Transport:
         # 每次重建的代价低（keep-alive 只在同批内复用）；先尊重 total_deadline
         deadline = time.monotonic() + float(timeout_s or self.cfg.total_deadline_s)
         h = {"Connection": "keep-alive"}
-        h.update(headers or {})
+        # 兜底：没显式传 headers 的一律带上标准头（含 Authorization: Bearer）。
+        # 历史 bug：capabilities() 没传 → 恒 401（/healthz、/time 免鉴权所以没暴露）。
+        h.update(self.headers() if headers is None else headers)
         if gzip_body and body is not None:
             body = gzip.compress(body, compresslevel=6)
             h["Content-Encoding"] = "gzip"
@@ -254,8 +256,7 @@ class Transport:
     # ------------------------------------------------------------------
     def get_time(self) -> Response:
         """A1 POST /time（免鉴权）—— 时钟校正。"""
-        return self.request("POST", "/time", body=b"{}",
-                            headers={"Content-Type": "application/json"},
+        return self.request("POST", "/time", body=b"{}", headers=self.headers(),
                             timeout_s=min(8.0, self.cfg.total_deadline_s))
 
     def sync_clock(self) -> dict:
@@ -331,7 +332,9 @@ class Transport:
         return self.request("GET", "/healthz", timeout_s=6.0, absolute=True)
 
     def capabilities(self) -> Response:
-        return self.request("GET", "/capabilities", timeout_s=6.0)
+        """O2 `/api/v1/capabilities` —— 需要 Bearer（nginx 只豁免 /healthz、/api/v1/time）。"""
+        return self.request("GET", "/capabilities", timeout_s=6.0,
+                            headers=self.headers())
 
 
 def _parse_retry_after(value: Optional[str]) -> Optional[float]:

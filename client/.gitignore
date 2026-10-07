@@ -1,0 +1,7 @@
+# 构建/测试产物（不要提交）
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.pytest_cache/

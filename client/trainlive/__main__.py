@@ -282,13 +282,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         try:
             r = tr.healthz()
             check("healthz", r.ok, "status=%s %s" % (r.status, r.body or r.error))
-            r2 = tr.get_time()
             t0 = time.time()
+            r2 = tr.get_time()
+            t1 = time.time()
             if r2.ok:
                 srv = r2.body.get("ts_unix_ms")
-                off = (srv - t0 * 1000.0) if isinstance(srv, (int, float)) else None
-                check("time_sync", True, "offset≈%.0fms" % off if off is not None
-                      else "no ts")
+                mid = (t0 + t1) / 2.0
+                off = (srv - mid * 1000.0) if isinstance(srv, (int, float)) else None
+                rtt = (t1 - t0) * 1000.0
+                check("time_sync", True,
+                      "offset≈%.0fms rtt≈%.0fms（±半个 RTT）" % (off, rtt)
+                      if off is not None else "no ts")
+                if off is not None and abs(off) > 5000:
+                    check("time_sync_skew", None,
+                          "本地与服务器差 %.1f s（>5s）：数据用 offset 校正，"
+                          "但证书校验用系统时钟，建议校时" % (off / 1000.0))
             else:
                 check("time_sync", False, "%s" % (r2.error,))
             r3 = tr.capabilities()
