@@ -1,0 +1,8 @@
+# trainlive server runtime dependencies (cpu75 / python:3.12-slim)
+# 版本全钉 —— 便于 deploy 侧 wheelhouse 离线可复现构建（docs/03 / task-9）
+fastapi==0.115.6
+uvicorn==0.34.0
+pydantic==2.10.4
+psycopg[binary,pool]==3.2.3
+Jinja2==3.1.5
+python-multipart==0.0.20
