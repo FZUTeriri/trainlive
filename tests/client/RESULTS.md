@@ -9,7 +9,7 @@ $ python3 -m pytest trainlive/tests/client -q -s
 ........................................................................ [ 38%]
 ........................................................................ [ 77%]
 .........................................                                [100%]
-185 passed in 110.87s (0:01:50)
+190 passed in 114.70s (0:01:54)
 ```
 
 覆盖范围：
@@ -29,6 +29,7 @@ $ python3 -m pytest trainlive/tests/client -q -s
 | `test_record_contract.py` | 9 种记录**全量对拍**（record_id/seq/ts 三元组/F17 location） |
 | `test_server_validator_crosscheck.py` | 用**服务端真实校验器**对拍：9/9 通过 + 3 类毒丸被双方一致拒绝 |
 | `test_preflight.py` | 预检镜像（防毒丸带走整批） |
+| `test_auth_headers.py` | **鉴权头对拍**：7 个 HTTP 方法全带 Bearer、公开方法清单对拍、doctor FAIL=0 |
 | `test_zero_dependency.py` | 零依赖三重证据 + 导入期无 IO/无线程 |
 | `test_config.py` / `test_node_identity.py` | 配置优先级/别名/未知键；F1 身份（**证明从不读 machine-id**） |
 
@@ -142,3 +143,78 @@ WAL 状态变更（`WAL enqueue/lease/ack/nack/bury`）、T1/T2/T3 耗时与缓�
 
 顺带修复（CP0 验证发现）：根挂载点 `/` 的前缀匹配写成 `"//"` → 容器本地盘误判为 `unknown`；
 断网重放未复用 `client_run_id` → 补发数据会落到另一个 run。
+
+## 7. 收口项：`capabilities` 恒 401（cp0-recon 复验发现，已修）
+
+**现象**：同一 token 同一时刻，`curl -H "Authorization: Bearer …" …/api/v1/capabilities` → **200**；
+客户端 `doctor` 的 `capabilities` 项 → **401**（doctor 因此永远有一项 FAIL，不能当放行门禁）。
+
+**根因**：`transport.request()` 只在调用方显式传 header 时才带鉴权，而 `capabilities()` 没传；
+`healthz()`/`get_time()` 恰好是 nginx 豁免端点所以没暴露。上报四件套（register/batch/heartbeat/finish）
+一直显式传 header，**上报链路不受影响**（与 E2E 成功一致）。
+
+**修复**：① `request()` 未显式给 headers 时**默认合并 `self.headers()`**（显式值覆盖在最后）；
+② `capabilities()`/`get_time()` 同时显式传 header（不依赖兜底）。
+
+**修复前后对比（CP0，真实服务端）**：
+
+```
+# 修复前
+[FAIL] capabilities             status=401 {'error': {'code': 'unauthorized', …}}
+结论：存在失败项（失败 1 项）
+
+# 修复后
+[OK ] capabilities             status=200
+结论：通过（失败 0 项）
+```
+
+**CP0 `doctor` 完整原始输出（修复后，2026-10-08 18:18 +08）**：
+
+```
+[OK ] zero_dependency          非标准库 import: 无
+[OK ] python                   3.11.15
+[OK ] node_id                  node_id=cp0 source=explicit dmi_serial=210619JSKUX2RB000004 boot_id=811d4e24
+[OK ] token_file               /root/.trainlive_token mode=0o600（内容不打印）
+[OK ] ca_bundle                /root/trainlive_ca.crt
+[OK ] buffer_dir               /var/lib/trainlive/buffer free=427267MB
+[OK ] healthz                  status=200 {'ok': True, 'db': 'ok', 'version': '0.1.0', 'uptime_s': 2050.9, …}
+[OK ] time_sync                offset≈7261ms rtt≈43ms（±半个 RTT）
+[WARN] time_sync_skew          本地与服务器差 7.3 s（>5s）：数据用 offset 校正，但证书校验用系统时钟，建议校时
+[OK ] capabilities             status=200
+[OK ] npu_info                 T1=1165.6ms 卡数=8
+[OK ] npu_watch                T2=1314.8ms watch_runs=1 killed=0
+[OK ] npu_usages               T3=917.5ms
+[WARN] npu_warning             npu-smi info 耗时 1166 ms 超过 T1 间隔 5s 的 10%，建议间隔 ≥ 11.7s
+结论：通过（失败 0 项）
+```
+
+（`npu_warning` 是提示项：sidecar 实际生效间隔 = `max(5, 服务端 hint 15, 自测建议 11.7) = 15 s`。）
+
+**新增回归测试 `tests/client/test_auth_headers.py`（5 项）**：mock 服务端加 `require_auth=True`
+（镜像 nginx：`/api/v1/*` 需 Bearer、`/api/v1/time` 豁免）；断言 7 个会发 HTTP 的公开方法全部带
+`Bearer`；`Transport` 公开方法清单对拍（新增方法漏测会红）；无 token 时不伪造头；
+CLI 级 doctor 对"要求 Bearer"的服务端 `capabilities` OK 且 FAIL=0。
+`pytest tests/client` → **190 passed**（185 + 5）。
+
+## 8. 时钟偏移 7.3 s：实测数据与处理决定（**不是缺陷，是有意取舍**）
+
+**实测（CP0 ↔ cpu75/Mac，三次背靠背，含 ~50 ms ssh 往返）**：
+
+```
+CP0=1791397105.132  local=1791397112.571   local - CP0 = +7.439 s
+CP0=1791397109.077  local=1791397116.332   local - CP0 = +7.256 s
+CP0=1791397112.646  local=1791397119.942   local - CP0 = +7.296 s
+```
+
+（recon §3.6 当时"差 ≤2 s"是两次非同时对时的弱证据，以本次为准。）
+
+**Lead 裁决（2026-10-08）**：
+
+1. **`ts` = 客户端时钟 + `clock.offset_ms` 校正 —— schema 语义保持不变，客户端不给记录打"服务端对齐时间"**。
+   理由：`ts` 是"事件在节点上发生的时刻"的**原始证据**，改成对齐时间等于篡改原始时间戳
+   （将来排障"训练到底有没有卡住 7 秒"会失去依据）。
+2. **UI v1 不应用 offset，属有意取舍**：本次真实 iteration 间隔是 50 s 量级，7.3 s 偏差在曲线上不可见；
+   run 内排序用 `seq`/`mono_ns`（不受墙钟影响）；v1 也不做跨节点对齐。**后来者请勿当成漏做**。
+3. **节点侧校时是正解但属运维范畴**：客户端只通过 `doctor` 的 `time_sync_skew` 报事实 + 建议
+   （见 `client/README.md` §6），**不自动改节点时间**（Pod 内、且不改他人环境）。
+4. `time_sync_skew` 这个 WARN 项按"事实与建议分开"保留。

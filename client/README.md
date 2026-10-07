@@ -137,7 +137,34 @@ run.finish("finished", exit_code=0)        # 等待上限 2 s，超时数据留�
 - **预检**：写 WAL 前逐条对照服务端硬性要求（`trainlive/preflight.py` 是服务端校验器的镜像）。
   不合格记录**不入批**，只告警+计数——避免"一条毒丸带走整批 400"（真机已踩 3 次）。
 
-## 6. 排障
+## 6. 部署前置检查（CP0）——**上线前逐条过**
+
+```bash
+PYTHONPATH=/opt/trainlive/client python3 -m trainlive doctor \
+  --node cp0 --token-file /root/.trainlive_token --ca-bundle /root/trainlive_ca.crt \
+  --buffer-dir /var/lib/trainlive/buffer
+```
+
+**判据：`结论：通过（失败 0 项）`**。逐项含义与不过时的处置：
+
+| 项 | 判据 | 不过怎么办 |
+|---|---|---|
+| 零依赖 / Python ≥3.9 | `zero_dependency=无`、`python=3.11.x` | 包被污染，重新 `tar` 分发 |
+| 节点身份 | `node_id=cp0 source=explicit` | **必须显式 `--node`**（Pod 名 / machine-id 不可用） |
+| token / CA | `token_file` 0600、`ca_bundle` 存在 | 找管理员经 `O3 POST /api/v1/nodes` 发一次性 token |
+| 缓冲目录 | 在**本地盘**、可写、余量 > `buffer_max_mb` | 换路径（不要 NFS，不要 `/dev/shm`） |
+| 连通性 | `healthz=200`、`time_sync` 有值、**`capabilities=200`** | capabilities 401 → token 无效/未带；healthz 失败 → 网络或证书 |
+| **节点校时（运维建议）** | 不应出现 `time_sync_skew` | 见下方说明 |
+| NPU 三级通道 | `npu_info/npu_watch/npu_usages` 全 OK、卡数符合预期 | 非 root 会 `dcmi module initialize failed`(-8005) |
+| `npu_watch … killed=0` | watch 自然退出、无残留进程 | `killed=1` 说明超时兜底生效，可接受但要留意 |
+
+> **节点校时建议（只建议，客户端不会自动改节点时间）**
+> CP0 是 k8s Pod，宿主/容器时钟可能落后 cpu75。实测（2026-10-08）CP0 比 cpu75/Mac
+> **慢 ~7.3 s**（三次背靠背 7.44 / 7.26 / 7.30 s，含 ~50 ms ssh 往返），`doctor` 会以
+> `[WARN] time_sync_skew` 报出。客户端**已如实上报** `clock.offset_ms`（三点采样 EWMA），
+> 数据侧可校正；**建议运维把节点 chrony/NTP 与 cpu75 对齐**（判据 = 这条 WARN 消失）。
+
+## 7. 排障
 
 ```bash
 # 体检：零依赖 / 节点身份 / token / CA / 缓冲目录 / 连通性 / 三层 NPU 耗时
@@ -153,15 +180,16 @@ python3 -m trainlive sidecar --help
 常见坑：
 
 - **证书**：必须给 `--ca-bundle`（Python 不读系统信任库，`requests` 的 certifi 坑同理）。
-- **时钟**：客户端会向 `/time` 校正 offset，并在心跳里上报；时间戳始终带时区 + `*_unix_ms`。
+- **时钟**：客户端会向 `/time` 校正 offset 并在心跳里上报；时间戳始终带时区 + `*_unix_ms`。
+  节点与 cpu75 有偏差时 `doctor` 会报 `time_sync_skew`（见 §6 的运维建议）。
 - **缓冲目录**：必须在**本地盘**，不要放 NFS（`/home` 是 NFS）；`/dev/shm` 只有 64 MB 也不能放。
 - **hw.lock**：同一节点同时跑两个 sidecar 时，后起的不会采集 NPU（会告警），这是预期行为。
 
-## 7. 测试
+## 8. 测试
 
 ```bash
 # 只依赖 pytest（开发机）；客户端本身零依赖
-python3 -m pytest tests/client -q                    # 185 项
+python3 -m pytest tests/client -q                    # 190 项
 python3 -m pytest tests/client/test_fault_injection.py -q -s   # 5 类故障注入 + p99 数字
 python3 -m pytest tests/client/test_server_validator_crosscheck.py -q  # 与服务端校验器两端对拍
 ```
@@ -171,7 +199,7 @@ python3 -m pytest tests/client/test_server_validator_crosscheck.py -q  # 与服�
 5 类故障注入（500/读超时/TLS 证书错误/连接被拒/极慢响应，`log_metrics` p99 < 5 ms）、
 假训练 sidecar 端到端（上报条数 == 解析行数）、CLI 回归。
 
-## 8. 与冻结契约的对应
+## 9. 与冻结契约的对应
 
 | 契约 | 实现位置 |
 |---|---|
