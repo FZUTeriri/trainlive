@@ -151,6 +151,12 @@ app.include_router(pages.router)
 `O3 POST /api/v1/nodes`（管理员，返回一次性明文 token）· `O4 POST /api/v1/nodes/{node_id}/rotate-token` ·
 `O5 GET /api/v1/retention/policy` · `O6 POST /api/v1/admin/retention/run`
 
+**实现期追加端点（v1.2 追认，全部要求 `X-TL-Admin-Token`，且**不得返回任何凭据/DSN/口令**）**
+`GET /api/v1/time`（与 A1 对偶，只回时间）· `GET /api/v1/schema`（契约元信息）·
+`POST /api/v1/admin/migrate`（执行迁移，部署/测试便利）· `GET /api/v1/admin/db`（仅返回 DB 大小、PG 版本串、各表行数——**已 review 确认不含凭据**）·
+`GET /api/v1/archive/usage`（归档容量水位，供 UI 顶栏）· `GET /api/v1/archive/jobs/{job_id}/verify` ·
+`POST /api/v1/archive/jobs/{job_id}/files/finalize`（分块上传收尾定稿）· `GET /api/v1/runs/{run_id}/hw/rollup`（分钟聚合序列）
+
 **蓝图**：`/api/v1` 前缀；`/healthz` 在根（对应 nginx `location = /healthz`）。
 **M15 路径白名单**：`files.preview_roots`，默认 `["/home/finetune_qwen3_6_35B/MindSpeed-MM", "/share/users/liangzhu"]`，
 白名单外一律 `403 path_not_allowed`；服务端只做路径校验与读取，**不做高亮**（高亮在前端，避免 XSS 面）。
@@ -164,6 +170,9 @@ app.include_router(pages.router)
 | `metric_points`（step 级） | **永久** | 不清理 |
 | `hw_samples`（原始，15 s 级） | **90 天** | cron 每日清理 |
 | `hw_rollup_1m`（分钟聚合） | **永久** | 写入时同步生成 |
+
+> ⚠️ **文档冲突澄清（v1.2）**：`docs/02` §8.4 的阶梯表里写"L0 原始 30 天"，**以本表 90 天为准**（用户决策 D5）。
+> 本文件对 `docs/02` 的优先关系见文首"规范来源"。
 
 ---
 
