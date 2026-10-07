@@ -13,6 +13,7 @@ get_stats / archive_usage / get_run_incremental / get_run_system / list_nodes / 
 from __future__ import annotations
 
 import json
+import re
 
 from fakes import T0, T_HW2, T_LAST_SEEN, T_STEP3, make_cards, make_dataset
 
@@ -401,3 +402,308 @@ def test_json_embedded_payload_parses_with_core_shapes(core_client):
     metrics = payload["metrics"] if "metrics" in payload else payload
     names = [s["metric"] for s in metrics["streams"]["train"]]
     assert names == ["train/loss", "train/grad_norm"], f"曲线顺序应为固定优先级：{names}"
+
+
+# --------------------------------------------------------------------------- #
+# Lead 裁决 ①：列表页"卡利用率"列（`latest_util_pct`）
+#   - 有值 ⇒ 显示真实百分比
+#   - 为 null（采集不到 / 服务端尚未追加）⇒ 显示 `—`，**绝不显示 0.0%**
+# --------------------------------------------------------------------------- #
+
+
+def _client_with(seeded, **overrides):
+    """用给定的 store 返回装配一个页面 client（with 语句使用）。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import app.pages as pages
+
+    data = core_seed()
+    data.update(overrides)
+    seeded(**data)
+    app = FastAPI()
+    app.include_router(pages.router)
+    return TestClient(app)
+
+
+_HW_CELL = re.compile(r'<span class="hw-avg num"[^>]*>\s*([^<]*?)\s*</span>')
+
+
+def test_list_card_utilization_shows_real_value(seeded):
+    row = dict(CORE_RUN_ROW, latest_util_pct=86.5)
+    with _client_with(seeded, list_runs={"runs": [row], "next_cursor": None, "total_estimate": 1}) as client:
+        html = client.get("/runs").text
+    cell = _HW_CELL.search(html)
+    assert cell, "列表页缺少卡利用率单元格"
+    assert cell.group(1) == "86.5%", f"卡利用率应显示真实值，实际 {cell.group(1)!r}"
+
+
+def test_list_card_utilization_null_shows_dash_not_zero(seeded):
+    """采集不到时（`latest_util_pct: null`）必须显示 `—` —— 0% 是假数据。"""
+    row = dict(CORE_RUN_ROW, latest_util_pct=None)
+    with _client_with(seeded, list_runs={"runs": [row], "next_cursor": None, "total_estimate": 1}) as client:
+        html = client.get("/runs").text
+    cell = _HW_CELL.search(html)
+    assert cell, "列表页缺少卡利用率单元格"
+    assert cell.group(1) == "—", f"null 必须显示 —，实际 {cell.group(1)!r}"
+    assert "0.0%" not in cell.group(1)
+
+
+def test_list_card_utilization_falls_back_to_latest_hw_aggregate(seeded):
+    """服务端尚未追加 `latest_util_pct` 时，退回 `latest_hw.avg_util_pct`（get_run 的形态）。"""
+    row = dict(CORE_RUN_ROW)
+    row.pop("latest_util_pct", None)
+    row["latest_hw"] = {"nodes": {"cp0": {"node_id": "cp0", "cards": make_cards(8), "age_s": 4.2, "interval_s": 5.0}}}
+    with _client_with(seeded, list_runs={"runs": [row], "next_cursor": None, "total_estimate": 1}) as client:
+        html = client.get("/runs").text
+    cell = _HW_CELL.search(html)
+    assert cell and cell.group(1).endswith("%"), f"应能从 latest_hw 聚合出利用率，实际 {cell.group(1)!r}"
+
+
+# --------------------------------------------------------------------------- #
+# record-design 2026-10-08 的"形状已稳定"实测样本（Q1/Q2/Q9/Q10/Q12/Q13/M2-M9）
+#   —— 这些字段现在**恒存在**，页面用它们时可以放心消费；
+#      但仍为 null 的字段（latest_util_pct / last_step / disk.free_bytes …）必须显示 —
+# --------------------------------------------------------------------------- #
+
+STABLE_RUN_ROW = {
+    "run_id": "stable-0001",
+    "run_name": "stable-smoke",
+    "project": "default",
+    "status": "running",
+    "duration_s": 0.013,
+    "eta_s": 0.0,
+    "latest_util_pct": None,
+    "last_step": 1,
+    "total_steps": 30,
+    "last_loss": 1.141715,
+    "best_val_loss": None,
+    "nodes": [{"node_id": "cp0", "world_size": 8, "role": "trainer"}],
+    "counters": {
+        "batches_total": 1,
+        "records_applied": 1,
+        "expected_missing": {},
+        "missing_total": 0,
+        "dropped_total": 0,
+        "parse_miss_total": 0,
+    },
+    "health": {"label": "ok", "missing_total": 0, "dropped_total": 0, "parse_miss_total": 0, "lost": 0, "loss_ratio": 0.0},
+}
+
+STABLE_ASSET = {
+    "asset_id": "stable-asset-1",
+    "run_id": "stable-0001",
+    "kind": "checkpoint.dcp",
+    "name": "iter_0000010",
+    "step": 10,
+    "path": "/home/finetune_qwen3_6_35B/MindSpeed-MM/save_path/iter_0000010",
+    "size_bytes": 140445001728,
+    "unique_bytes": 40000000000,
+    "file_count": 137,
+    "largest_file_bytes": 2147483648,
+    "shard_count": 128,
+    "shard_expected": 128,
+    "checkpointed_iteration": 10,
+    "complete": True,
+    "format": "dcp",
+    "keep": True,
+    "archive": {"state": "none"},
+    "model_ref": {"family": "Qwen3.6-35B-A3B"},
+    "created_at_unix_ms": T_STEP3,
+}
+
+STABLE_NODE_NO_HW = {
+    "node_id": "cp0",
+    "hostname": "cp0-train-01",
+    "online": True,
+    "last_seen_ms": T_LAST_SEEN,
+    "npu_model": "Ascend 910B4",
+    "npu_count": 8,
+    "driver_version": "24.1.rc3",
+    "cann_version": "9.1.0",
+    "has_hw": False,
+    "avg_util_pct": 0,          # ⚠️ 没采样时服务端给 0，但 has_hw=false ⇒ 必须显示 —
+    "avg_hbm_pct": 0,
+    "disk": {"free_bytes": None, "total_bytes": None},
+    "host": {"cpu_util_pct": None, "mem_used_pct": None},
+}
+
+STABLE_JOB = {
+    "job_id": "aj-stable",
+    "asset_id": "stable-asset-1",
+    "asset_name": "iter_0000010",
+    "state": "running",
+    "bytes_done": 0,
+    "bytes_total": 140445001728,
+    "rate_bps": 0.0,
+    "eta_s": 0,
+    "files_done": 0,
+    "files_total": 137,
+    "unique_bytes": 0,
+    "pct": 0.0,
+    "dedup_ratio": 0.0,
+    "current_file": "iter_0000010/__0_0.distcp",
+    "log_tail": [],
+}
+
+
+def stable_seed() -> dict:
+    data = core_seed()
+    data.update(
+        {
+            "list_runs": {"runs": [STABLE_RUN_ROW], "next_cursor": None, "total_estimate": 1},
+            "get_run": dict(STABLE_RUN_ROW, config={"key_params": {"val_interval": 0, "train_iters": 30}}),
+            "get_run_assets": [STABLE_ASSET],
+            "list_assets": {"assets": [STABLE_ASSET], "next_cursor": None},
+            "list_nodes": [STABLE_NODE_NO_HW],
+            "list_nodes_hw_latest": {},
+            "get_run_hw_latest": None,
+            "list_archive_jobs": {"jobs": [STABLE_JOB], "next_cursor": None, "usage": CORE_ARCHIVE_USAGE},
+            "get_archive_job": STABLE_JOB,
+            "get_run_incremental": {
+                "next_seq": 5,
+                "server_ts_unix_ms": T_LAST_SEEN,
+                "metrics": [{"stream": "train", "series": [{"metric": "train/loss", "unit": "", "points": [[2, 0.96, T_LAST_SEEN]]}]}],
+                "events": [],
+                "hw_latest": {},
+                "assets": [],
+                "run": {
+                    "status": "running",
+                    "last_step": 2,
+                    "total_steps": 30,
+                    "counters": {"batches_total": 2, "records_applied": 2, "expected_missing": {},
+                                 "missing_total": 0, "dropped_total": 0, "parse_miss_total": 0},
+                },
+            },
+        }
+    )
+    return data
+
+
+@pytest.fixture()
+def stable_client(seeded):
+    import app.pages as pages
+
+    seeded(**stable_seed())
+    app = FastAPI()
+    app.include_router(pages.router)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        yield client
+    pages._ENV = None
+
+
+def test_stable_server_health_object_is_authoritative(stable_client):
+    """服务端 health{label:ok} 优先于本地推算（两条口径不许打架）。"""
+    html = stable_client.get("/runs").text
+    assert "采集正常" in html
+    assert "无采集计数" not in html
+
+
+def test_stable_server_health_warn_and_bad_mapping(seeded):
+    for label, expect in (("warn", "有轻微丢点"), ("bad", "采集异常")):
+        row = dict(STABLE_RUN_ROW, health={"label": label, "missing_total": 12, "lost": 12, "loss_ratio": 0.02})
+        data = stable_seed()
+        data["list_runs"] = {"runs": [row], "next_cursor": None, "total_estimate": 1}
+        seeded(**data)
+        import app.pages as pages
+
+        app = FastAPI()
+        app.include_router(pages.router)
+        with TestClient(app, raise_server_exceptions=False) as client:
+            html = client.get("/runs").text
+        pages._ENV = None
+        assert expect in html, f"health.label={label} 应显示「{expect}」"
+        assert "缺口 12 点" in html
+
+
+def test_stable_latest_util_pct_null_shows_dash(stable_client):
+    """无 hw ⇒ latest_util_pct=null ⇒ 显示 —（不是 0.0%）。"""
+    html = stable_client.get("/runs").text
+    cell = _HW_CELL.search(html)
+    assert cell and cell.group(1) == "—", f"实际 {cell.group(1) if cell else None!r}"
+
+
+def test_stable_asset_flattened_completeness_renders(stable_client):
+    """Q10 展平字段（complete/shard_count/shard_expected/checkpointed_iteration）不再 Undefined。"""
+    html = stable_client.get("/runs/stable-0001").text
+    assert "已写完" in html
+    assert "128 分片" in html
+    assert "175aa" not in html  # 没有 Undefined 泄漏
+
+
+def test_stable_asset_flattened_incomplete_blocks_archive(seeded):
+    asset = dict(STABLE_ASSET, complete=False, shard_count=116, shard_expected=128)
+    data = stable_seed()
+    data["get_run_assets"] = [asset]
+    data["list_assets"] = {"assets": [asset], "next_cursor": None}
+    seeded(**data)
+    import app.pages as pages
+
+    app = FastAPI()
+    app.include_router(pages.router)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        html = client.get("/models").text
+    pages._ENV = None
+    assert "未写完 · 不可归档" in html
+
+
+def test_stable_node_has_hw_false_never_shows_zero_util(stable_client):
+    """`has_hw=false` + `avg_util_pct=0` ⇒ 显示 —（0% 是假数据）。"""
+    html = stable_client.get("/hardware").text
+    assert "该节点还没有硬件采样" in html
+    assert "0.0%" not in html, "没有采样时不得显示 0.0%"
+
+
+def test_stable_node_has_hw_true_shows_value(seeded):
+    node = dict(STABLE_NODE_NO_HW, has_hw=True, avg_util_pct=86.5, avg_hbm_pct=84.2)
+    data = stable_seed()
+    data["list_nodes"] = [node]
+    seeded(**data)
+    import app.pages as pages
+
+    app = FastAPI()
+    app.include_router(pages.router)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        html = client.get("/hardware").text
+    pages._ENV = None
+    assert "86.5%" in html and "84.2%" in html
+
+
+def test_stable_counters_aliases_reduce_gap_count(seeded):
+    """`dropped_total`（服务端归一后的名字）与旧名 `records_dropped_total` 都要认。"""
+    row = dict(STABLE_RUN_ROW)
+    row.pop("health")
+    row["counters"] = {"batches_total": 1, "records_applied": 1, "dropped_total": 5, "parse_miss_total": 0}
+    data = stable_seed()
+    data["list_runs"] = {"runs": [row], "next_cursor": None, "total_estimate": 1}
+    seeded(**data)
+    import app.pages as pages
+
+    app = FastAPI()
+    app.include_router(pages.router)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        html = client.get("/runs").text
+    pages._ENV = None
+    assert "丢 5" in html or "丢弃 5" in html, "dropped_total 未被计入"
+
+
+def test_stable_incremental_counters_normalized(seeded):
+    """Q9 的 run.counters 走同一份归一（此前是原始 JSONB，同样会缺键）。"""
+    data = stable_seed()
+    seeded(**data)
+    import app.pages as pages
+
+    app = FastAPI()
+    app.include_router(pages.router)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        body = client.get("/fragments/runs/stable-0001/incremental?since_seq=0").json()
+    pages._ENV = None
+    counters = body["run"]["counters"]
+    for key in ("records_sent_total", "records_dropped_total", "parse_miss_total", "http_fail_total", "last_http_ok_unix_ms"):
+        assert key in counters, f"增量里的 counters 缺少归一键 {key}"
+    assert body["run"]["health"]["label"] == "采集正常"
+
+
+def test_stable_zone_all_pages_render(stable_client):
+    for path in ("/", "/runs", "/runs/stable-0001", "/hardware", "/models", "/datasets"):
+        response = stable_client.get(path)
+        assert response.status_code == 200, f"{path} ⇒ {response.status_code}"

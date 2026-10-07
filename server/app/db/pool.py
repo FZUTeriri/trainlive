@@ -22,6 +22,7 @@ log = logging.getLogger("trainlive.db")
 
 _pool: ConnectionPool | None = None
 _lock = threading.Lock()
+_local = threading.local()
 
 
 def init_pool(dsn: str | None = None, *, min_size: int | None = None, max_size: int | None = None,
@@ -67,10 +68,31 @@ def get_pool() -> ConnectionPool:
 
 @contextmanager
 def connect() -> Iterator[psycopg.Connection]:
-    """借一条连接；正常退出时提交，异常时回滚。"""
-    pool = get_pool()
-    with pool.connection() as conn:  # 自动 commit/rollback + 归还
-        yield conn
+    """借一条连接；正常退出时提交，异常时回滚。
+
+    会记录**取连接的等待时间**：等待久 = 池太小或有人长时间占着连接；
+    等待不久但请求慢 = SQL/Python 本身慢。这是负载演练定位瓶颈的关键信号。
+    """
+    import time as _time
+
+    active_pool = get_pool()
+    depth = getattr(_local, "depth", 0)
+    if depth:
+        # 嵌套取连接 = 并发下池死锁的根源（外层持有 + 内层再借）。
+        # 正确做法见 queries._use()：一个请求只取一条连接，内部助手用 cur= 复用。
+        log.warning("nested db connection acquisition (depth=%d) - use queries._use(cur) instead",
+                    depth + 1)
+    _local.depth = depth + 1
+    started = _time.perf_counter()
+    try:
+        with active_pool.connection() as conn:  # 自动 commit/rollback + 归还
+            waited_ms = (_time.perf_counter() - started) * 1000
+            if waited_ms >= settings.slow_db_wait_ms():
+                log.warning("db pool acquire waited %.0f ms (pool_max=%s)",
+                            waited_ms, active_pool.max_size)
+            yield conn
+    finally:
+        _local.depth = depth
 
 
 @contextmanager

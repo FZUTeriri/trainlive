@@ -36,15 +36,16 @@ def test_m11_to_m14_register_and_files(client, tmp_path, monkeypatch):
     _allow(monkeypatch, tmp_path)
 
     node_id, token = new_node(client)
-    body = _dataset_body(node_id, str(data_dir))
+    unique = uuid.uuid4().hex[:8]
+    body = _dataset_body(node_id, str(data_dir), name=f"ds-{unique}")
     created = client.post("/api/v1/datasets", json=body, headers=auth(token))
     assert created.status_code == 200 and created.json()["created"] is True
 
     again = client.post("/api/v1/datasets", json=body, headers=auth(token))
     assert again.json()["created"] is False
 
-    listed = client.get("/api/v1/datasets?role=train&q=ds").json()["datasets"]
-    assert len(listed) == 1
+    listed = client.get(f"/api/v1/datasets?role=train&q={unique}").json()["datasets"]
+    assert len(listed) == 1, f"按唯一名字过滤应只命中 1 条，实际 {len(listed)}"
     dataset_id = listed[0]["dataset_id"]
     detail = client.get(f"/api/v1/datasets/{dataset_id}").json()
     assert detail["meta"]["split"] == "train" and detail["schema"]["fields"][0]["name"] == "messages"

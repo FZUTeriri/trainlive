@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trainlive"
+version = "0.1.0"
+description = "trainlive 训练侧采集客户端（纯 Python 标准库，零第三方依赖）"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Proprietary" }
+authors = [{ name = "trainlive" }]
+# 零第三方依赖：CP0 无公网 PyPI，且历史上装包降级过 protobuf。
+# 这里必须是空列表，任何新增依赖都会破坏离线安装能力。
+dependencies = []
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Operating System :: POSIX :: Linux",
+]
+
+[project.scripts]
+trainlive = "trainlive.__main__:main"
+
+[tool.setuptools]
+packages = ["trainlive"]
+zip-safe = false

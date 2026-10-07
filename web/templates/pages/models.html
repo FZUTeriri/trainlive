@@ -101,6 +101,16 @@
                   {% if asset.run_id %}<a href="/runs/{{ asset.run_id }}">{{ asset.run_name or asset.run_id }}</a>
                   {% else %}<span class="muted">{{ asset.run_name | dash }}</span>{% endif %}
                   <div class="muted small">step {{ asset.step | fmt_int }} · {{ asset.name }}</div>
+                  {# F13：归档前必须确认 checkpoint 真的写完了（只看目录存在是错的） #}
+                  {% if asset.incomplete %}
+                    <div class="badge badge-bad" title="{{ asset.incomplete_reason or '分片/metadata 不齐全' }}">未写完 · 不可归档</div>
+                  {% elif asset.complete %}
+                    <div class="muted small" title="判据：checkpointed_iteration={{ asset.checkpointed_iteration | dash }}，分片 {{ asset.shard_count | fmt_int }}/{{ asset.shard_expected | fmt_int }}">
+                      ✔ 已写完{% if asset.shard_count %}（{{ asset.shard_count | fmt_int }} 分片{% if asset.shard_expected %} / 期望 {{ asset.shard_expected | fmt_int }}{% endif %}）{% endif %}
+                    </div>
+                  {% elif asset.kind and asset.kind.startswith('checkpoint') %}
+                    <div class="muted small" title="客户端未上报完成判据 —— 归档前请人工确认">完成判据未知</div>
+                  {% endif %}
                 </td>
                 <td><span class="badge">{{ asset.kind }}</span></td>
                 <td>

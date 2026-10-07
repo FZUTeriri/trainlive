@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""tlive-doctor —— 体检：服务端连通性 / 证书 / token / 归档根可写 / 容量 / 客户端版本 / F13。
+
+两种用法：
+
+    # 在 cpu75（服务端侧）跑：检查本地归档根可写、容量水位、容器/证书
+    tools/tlive-doctor --server https://172.16.12.75:15001 \
+        --archive-root /share/users/liangzhu/trainlive-archive --admin-token-file …
+
+    # 在节点（CP0）上跑：检查到服务端的连通性、token 是否有效、待办作业、源目录 F13 判据
+    tools/tlive-doctor --node cp0 --token-file /root/.trainlive_token \
+        --check-checkpoint /home/finetune_qwen3_6_35B_4x/save_path/chemcot/iter_00000809
+
+退出码：0 全部通过；1 有 FAIL；3 只有 WARN（可继续用）。
+**只读**：除了在归档根下建/删一个临时文件探针外不做任何写操作。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import ssl
+import sys
+import time
+import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _tlive import (EXIT_FAIL, EXIT_NODATA, EXIT_OK, REPO_ROOT, add_common_args, emit,  # noqa: E402
+                    human_bytes, make_client, read_token, run)
+
+OK, WARN, FAIL = "OK", "WARN", "FAIL"
+RESULTS: list = []
+
+
+def rec(name: str, status: str, detail: str = "") -> None:
+    RESULTS.append({"check": name, "status": status, "detail": detail})
+    print("[%-4s] %-26s %s" % (status, name, detail))
+
+
+def check_server(args) -> None:
+    client = make_client(args, token=False)
+
+    def _do() -> int:
+        t0 = time.time()
+        resp = client.request("GET", "/healthz")
+        ms = (time.time() - t0) * 1000
+        obj = resp.json() or {}
+        if obj.get("ok"):
+            rec("server.healthz", OK, "%.0f ms  db=%s version=%s" % (ms, obj.get("db"),
+                                                                    obj.get("version")))
+        else:
+            rec("server.healthz", FAIL, json.dumps(obj, ensure_ascii=False))
+        return EXIT_OK
+
+    try:
+        _do()
+    except Exception as exc:
+        rec("server.healthz", FAIL, str(exc))
+
+
+def check_tls(args) -> None:
+    parsed = urllib.parse.urlsplit(args.server if "://" in args.server else "https://" + args.server)
+    if parsed.scheme != "https":
+        rec("tls.certificate", WARN, "服务端不是 https（%s）" % args.server)
+        return
+    host, port = parsed.hostname, parsed.port or 443
+    try:
+        ctx = ssl.create_default_context(
+            cafile=args.ca_file) if args.ca_file else ssl.create_default_context()
+        if args.insecure:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        with socket_create(host, port, ctx) as sock:
+            cert = sock.getpeercert()
+            subject = dict(x[0] for x in cert.get("subject", [])) if cert else {}
+            not_after = cert.get("notAfter") if cert else None
+            sans = [v for k, v in cert.get("subjectAltName", [])] if cert else []
+            rec("tls.certificate", OK, "CN=%s 到期=%s SAN=%s"
+                % (subject.get("commonName"), not_after, ",".join(sans[:5]) or "-"))
+    except ssl.SSLCertVerificationError as exc:
+        rec("tls.certificate", FAIL, "证书校验失败：%s（需要 --ca-file 指向内部 CA）" % exc.verify_message)
+    except Exception as exc:
+        rec("tls.certificate", FAIL, str(exc))
+
+
+def socket_create(host: str, port: int, ctx: ssl.SSLContext):
+    import socket
+    raw = socket.create_connection((host, port), timeout=10)
+    return ctx.wrap_socket(raw, server_hostname=host)
+
+
+def check_token(args) -> None:
+    token = read_token(args)
+    if not token:
+        rec("node.token", WARN, "未提供 token（--token-file 不存在）；仅影响节点侧接口检查")
+        return
+    if os.path.exists(getattr(args, "token_file", "") or ""):
+        mode = os.stat(args.token_file).st_mode & 0o777
+        if mode & 0o077:
+            rec("node.token.perms", WARN, "%s 权限 %o（应为 600）" % (args.token_file, mode))
+        else:
+            rec("node.token.perms", OK, "%s 权限 %o" % (args.token_file, mode))
+    client = make_client(args)
+    if not args.node:
+        rec("node.token", WARN, "未指定 --node，无法校验 token 归属")
+        return
+    try:
+        resp = client.request("GET", "/api/v1/archive/jobs?node_id=%s&limit=1"
+                              % urllib.parse.quote(args.node))
+        jobs = (resp.json() or {}).get("jobs") or []
+        active = [j for j in jobs if j.get("state") in ("queued", "leased", "running", "verifying")]
+        rec("node.token", OK, "token 可用；%s 当前 %d 个活跃作业"
+            % (args.node, len(active)))
+    except Exception as exc:
+        rec("node.token", FAIL, str(exc))
+
+
+def check_archive_root(args) -> None:
+    root = args.archive_root
+    if not root:
+        rec("archive.root", WARN, "未指定 --archive-root，跳过本地写探测")
+        return
+    if not os.path.isdir(root):
+        rec("archive.root", FAIL, "目录不存在：%s" % root)
+        return
+    probe = os.path.join(root, ".tlive-doctor-%d" % os.getpid())
+    try:
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        os.unlink(probe)
+        rec("archive.root", OK, "%s 可写（临时探针已删除）" % root)
+    except OSError as exc:
+        rec("archive.root", FAIL, "不可写：%s" % exc)
+    subdirs = ["blobs", "manifests", "datasets", "backup", "logs"]
+    missing = [d for d in subdirs if not os.path.isdir(os.path.join(root, d))]
+    if missing:
+        rec("archive.layout", WARN, "缺少子目录：%s（部署脚本会创建）" % ",".join(missing))
+    else:
+        rec("archive.layout", OK, "子目录齐全：%s" % ",".join(subdirs))
+    try:
+        st = os.statvfs(root)
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bavail * st.f_frsize
+        from archiver import capacity as cap
+        q = cap.quota_bytes()
+        reserve = min(total, q) * cap.guard_ratio()
+        status = OK if free - reserve > 0 else WARN
+        rec("archive.capacity", status, "剩余 %s / 总 %s；配额 %s，保留线 %s"
+            % (human_bytes(free), human_bytes(total), human_bytes(q), human_bytes(reserve)))
+    except OSError as exc:
+        rec("archive.capacity", FAIL, str(exc))
+
+
+def check_watermark(args) -> None:
+    client = make_client(args, token=False)
+    try:
+        obj = client.request("GET", "/api/v1/archive/usage").json() or {}
+    except Exception:
+        rec("archive.watermark", WARN, "服务端未提供 /api/v1/archive/usage（P1 可选端点）")
+        return
+    rec("archive.watermark", OK, "已用 %s / %s（%.1f%%）"
+        % (human_bytes(obj.get("used_bytes")), human_bytes(obj.get("effective_total_bytes")),
+           100 * float(obj.get("used_pct") or 0)))
+
+
+def check_client_version(args) -> None:
+    from archiver import VERSION
+    rec("client.version", OK, "archiver %s（python %s）"
+        % (VERSION, sys.version.split()[0]))
+    if sys.version_info < (3, 9):
+        rec("client.python", WARN, "Python < 3.9，未充分测试")
+
+
+def check_checkpoint(args) -> None:
+    if not args.check_checkpoint:
+        return
+    from archiver.readiness import check_readiness
+    res = check_readiness(args.check_checkpoint)
+    if res["ready"]:
+        c = res["checks"]
+        rec("f13.readiness", OK, "tracker=%s .metadata=%s 分片=%s/%s"
+            % (c.get("tracker_value"), c.get("metadata_exists"), c.get("shard_count"),
+               c.get("expected_shards")))
+    else:
+        rec("f13.readiness", FAIL, "；".join(res["reasons"]))
+    for w in res.get("warnings") or []:
+        rec("f13.warning", WARN, w)
+
+
+def check_child_processes(args) -> None:
+    """残留子进程/僵尸检查（F3 预警：真机上曾出现 4 个 npu-smi <defunct>）。
+
+    归档 agent 本身**零 subprocess**（纯标准库），但 doctor 会在节点上巡检：
+      1. 本进程若存在未 wait 的子进程 → FAIL（说明有代码只 terminate 不 wait）；
+      2. 全机僵尸（state=Z）→ WARN 并列出 PID/PPID/命令名，提示由谁负责收尸。
+    """
+    # 1) 自己的子进程：非阻塞收尸一次；仍有存活/僵尸则说明没收干净
+    try:
+        pid, status = os.waitpid(-1, os.WNOHANG)
+        if pid:
+            rec("proc.children", FAIL, "发现未回收的子进程 pid=%d status=%d（应 wait）" % (pid, status))
+        else:
+            rec("proc.children", OK, "无未回收子进程")
+    except ChildProcessError:
+        rec("proc.children", OK, "无未回收子进程")
+    except OSError as exc:
+        rec("proc.children", WARN, str(exc))
+
+    # 2) 全机僵尸进程
+    zombies = []
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % entry, "r") as fh:
+                    parts = fh.read().split()
+                state, ppid, name = parts[2], parts[3], parts[1]
+            except (OSError, IndexError):
+                continue
+            if state == "Z":
+                zombies.append("%s(ppid=%s,%s)" % (entry, ppid, name.strip("()")))
+    except OSError as exc:
+        rec("proc.zombies", WARN, "非 Linux 或 /proc 不可用，跳过僵尸巡检（%s）" % exc)
+        return
+    if zombies:
+        rec("proc.zombies", WARN, "全机僵尸 %d 个：%s —— 采集类命令必须 read-满即 terminate+wait"
+            % (len(zombies), ", ".join(zombies[:6])))
+    else:
+        rec("proc.zombies", OK, "全机无僵尸进程")
+
+
+def check_dist(args) -> None:
+    files = [f for f in ("trainlive-dist.tar.gz",) if os.path.exists(os.path.join(os.getcwd(), f))]
+    rec("client.dist", OK if files else WARN,
+        "分发包：%s" % (",".join(files) if files else "当前目录无 trainlive-dist.tar.gz"))
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="tlive-doctor", description="trainlive 体检")
+    add_common_args(p)
+    p.add_argument("--node", default=os.environ.get("NODE_ID"))
+    p.add_argument("--archive-root", default=os.environ.get(
+        "TRAINLIVE_ARCHIVE_ROOT", "/share/users/liangzhu/trainlive-archive"))
+    p.add_argument("--check-checkpoint", default=None, help="顺带做 F13 可搬性判据")
+    p.add_argument("--skip-tls", action="store_true")
+    args = p.parse_args(argv)
+
+    print("== trainlive doctor ==  server=%s" % args.server)
+    check_client_version(args)
+    check_server(args)
+    if not args.skip_tls:
+        check_tls(args)
+    check_token(args)
+    check_archive_root(args)
+    check_watermark(args)
+    check_checkpoint(args)
+    check_child_processes(args)
+    check_dist(args)
+
+    fails = [r for r in RESULTS if r["status"] == FAIL]
+    warns = [r for r in RESULTS if r["status"] == WARN]
+    print("\n== 汇总：%d 项，FAIL=%d WARN=%d ==" % (len(RESULTS), len(fails), len(warns)))
+    if args.json:
+        print(json.dumps({"results": RESULTS, "fail": len(fails), "warn": len(warns)},
+                         ensure_ascii=False, indent=2))
+    if fails:
+        return EXIT_FAIL
+    return EXIT_NODATA if warns else EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

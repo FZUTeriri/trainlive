@@ -1,121 +1,205 @@
-# trainlive-prod 部署说明（P0）
+# trainlive-prod 部署说明（cpu75）
 
-自建训练可视化平台的部署目录。**P0 阶段只部署 nginx**（TLS 终止 + 静态占位页 + `/health`）；
-业务 API 与数据库在 P1 加入（见文末「P1 预留」）。
+自建训练可视化平台的部署目录。**P0 已上线 nginx（TLS + 静态占位）**；
+**P1 起为完整栈**：`nginx → api(uvicorn) → postgres`，外加 `cron`（备份/保留策略/证书巡检）。
 
-部署机：**cpu75**（openEuler 22.03 aarch64 / Docker 29.2.1 + compose v5.6.0），
-部署目录 **`/home/liangzhu/trainlive-prod/`**（与 `mlflow-prod` 平级，compose 项目名 `trainlive-prod`，独立网络）。
+部署机：**cpu75**（openEuler 22.03 aarch64 / Docker 29.2.1 + compose v5.6.0 +
+buildx v0.17.1），部署目录 **`/home/liangzhu/trainlive-prod/`**（与 `mlflow-prod` 平级，
+compose 项目名 `trainlive-prod`，独立网络，**不碰别人任何容器/网络/卷**）。
+
+构建上下文是**仓库镜像目录** `/home/liangzhu/trainlive-src/`（`TRAINLIVE_REPO` 可覆盖），
+由开发机 `rsync` 同步：`rsync -az --exclude deploy/certs/ --exclude deploy/secrets/ ./ cpu75:/home/liangzhu/trainlive-src/`
 
 ---
 
-## 1. 入口与端口
+## 1. 拓扑与端口
+
+```
+浏览器/运维 ──HTTPS 15001──> nginx ──frontend──> api:8000 ──backend(internal)──> postgres
+                                │                     │                              ▲
+                                └ 唯一对外端口         └ /archive ← /share NFS         └ cron: pg_dump/保留策略/证书巡检
+```
 
 | 项 | 值 |
 |---|---|
-| 容器 | `trainlive-nginx`（`nginx:alpine`，`restart: unless-stopped`） |
-| 端口发布 | **`172.16.12.75:15001:443`** |
-| 校园网入口（日常） | **`https://10.26.15.53:15001`** |
+| 容器 | `trainlive-nginx` · `trainlive-api` · `trainlive-postgres` · `trainlive-cron` |
+| 端口发布 | **`172.16.12.75:15001:443`**（仅 nginx 对外；api/postgres 只在内部网络） |
+| 校园网入口 | **`https://10.26.15.53:15001`**（校园 1:1 NAT，实测直通、~30 ms） |
 | 内网 / CP0 入口 | `https://172.16.12.75:15001` |
-| VPN 侧（未发布，需要时加） | `https://10.13.13.2:15001`（compose 里追加 `"10.13.13.2:15001:443"` 即可） |
-| 健康检查 | `GET /health` → `200 ok`（容器 healthcheck 亦用此路径） |
-| P0 期间 `/api/` | 返回 **503**，这是预期行为（API 属 P1） |
+| 健康检查 | nginx `GET /health`→`200 ok`；应用 `GET /healthz`→`{"ok":true,"db":"ok"}`（均免认证） |
+| 归档根（宿主） | `/share/users/liangzhu/trainlive-archive/`（`artifacts/ blobs/ manifests/ datasets/ backup/ logs/`） |
+| 归档根（容器内） | `/archive`（api 与 cron 挂载） |
+| 数据库 | `trainlive-postgres`，数据目录 = docker 命名卷 **`trainlive-prod_pg-data`**（根盘，**绝不放 /share**，F10） |
 
-> ⚠️ **不要 bind `10.26.15.53`**：它**不是 cpu75 的网卡地址**，而是校园侧 1:1 NAT 转发到
-> `172.16.12.75`（实测：在 cpu75 上监听 16000，Mac 经 `10.26.15.53:16000` 可直连成功）。
-> 绑它必然失败（`cannot assign requested address`）。同时 cpu75 **自身访问 `10.26.15.53` 不通**
-> （无 hairpin NAT），所以服务端自检脚本一律用 `172.16.12.75`。
+> ⚠️ **不要 bind `10.26.15.53`**：它不是本机地址，而是校园侧 1:1 NAT 转发到 `172.16.12.75`
+> （实测：cpu75 上监听 16000，Mac 经 `10.26.15.53:16000` 可直连）。绑它必然失败。
+> cpu75 自身访问 `10.26.15.53` 也不通（无 hairpin），服务端自检一律用 `172.16.12.75`。
 
 ## 2. 目录结构
 
 ```
 deploy/
-├── compose.yaml                     # 项目 trainlive-prod（P0：仅 nginx）
+├── compose.yaml                  # 四个服务 + secrets + 命名卷 pg-data
+├── Dockerfile                    # api 镜像（上下文=仓库根；多阶段 + 可选 wheelhouse）
+├── Dockerfile.dockerignore       # BuildKit 用 <Dockerfile>.dockerignore 排除大件
 ├── config/
-│   ├── nginx.conf                   # TLS/gzip/http2/超时/timed 日志；P1 的 /api/ 反代已写好（注释态）
-│   └── openssl-server.cnf           # CN=trainlive.cpu75.internal + 3 个 IP SAN
+│   ├── nginx.conf                # TLS/gzip/http2 + basic auth 边界 + 反代
+│   └── openssl-server.cnf        # CN=trainlive.cpu75.internal + 3 个 IP SAN
+├── cron/run-scheduler.sh         # 容器内定时任务（备份/保留策略/证书巡检/水位）
 ├── scripts/
-│   └── initialize-deployment.sh     # 幂等：拷 CA → 签证书 → 校验链 → 校验 compose
-├── www/index.html                   # P0 占位页
-├── certs/                           # 【生成物，不入 git】ca.crt/ca.key/ca.srl/server.crt/server.key
-├── P0-ACCEPTANCE.md                 # P0 验收原始输出
+│   ├── initialize-deployment.sh  # 幂等：CA 复用签证书 + 生成 secrets + 归档目录 + compose 校验
+│   ├── make-htpasswd.sh          # 生成 basic auth 口令文件（0600）
+│   └── entrypoint-api.sh         # 把 /run/secrets/* 变成环境变量（口令不进 compose/env）
+├── secrets/                      # 【不入库】htpasswd / htpasswd_password / pg_password / admin_token
+├── certs/                        # 【不入库】ca.* + server.*（仅存在于 cpu75）
+├── wheelhouse/                   # 【可选】离线 wheel（空则在线装 pypi）
+├── www/index.html                # P0 静态占位页（现由 api 的 Web UI 取代，保留作回退）
+├── P0-ACCEPTANCE.md / P1-ACCEPTANCE.md
 └── README.md
 ```
 
-## 3. 首次部署（在 Mac 上执行）
+## 3. 首次部署 / 更新 / 回滚
 
 ```bash
-cd /Users/zliang/training-live/trainlive/deploy
-# 1) 同步到 cpu75（certs/ 不同步：私钥只在 cpu75 本地生成，绝不经过本机）
-rsync -az -e ssh ./ cpu75:/home/liangzhu/trainlive-prod/
-# 2) 在 cpu75 上初始化（拷 CA 副本 + 签证书 + 校验）并启动
-ssh cpu75 'cd /home/liangzhu/trainlive-prod && ./scripts/initialize-deployment.sh && docker compose up -d'
-# 3) 验收
+# 0) 开发机同步（不传私钥：certs/secrets 只在 cpu75 本地生成）
+rsync -az --exclude deploy/certs/ --exclude deploy/secrets/ ./ cpu75:/home/liangzhu/trainlive-src/
+rsync -az --exclude certs/ --exclude 'secrets/*' deploy/ cpu75:/home/liangzhu/trainlive-prod/
+
+# 1) 初始化（幂等：已存在的一律保留）
+ssh cpu75 'cd /home/liangzhu/trainlive-prod && ./scripts/initialize-deployment.sh'
+
+# 2) 构建 + 启动
+ssh cpu75 'cd /home/liangzhu/trainlive-prod && docker compose build api && docker compose up -d'
 ssh cpu75 'cd /home/liangzhu/trainlive-prod && docker compose ps'
-curl -sk -o /dev/null -w '%{http_code} %{time_total}\n' https://10.26.15.53:15001/health   # → 200
+
+# 3) 验收
+curl -sk https://10.26.15.53:15001/healthz                 # {"ok":true,"db":"ok"}
+curl -sk -o /dev/null -w '%{http_code}\n' https://10.26.15.53:15001/   # 401（未登录）
 ```
 
-## 4. 日常更新与回滚
+日常更新：
 
-```bash
-# 改配置后（nginx.conf）：同步 → 校验 → reload（不断连接）
-rsync -az -e ssh ./ cpu75:/home/liangzhu/trainlive-prod/
-ssh cpu75 'docker exec trainlive-nginx nginx -t && docker exec trainlive-nginx nginx -s reload'
-# 改 compose.yaml 后：
-ssh cpu75 'cd /home/liangzhu/trainlive-prod && docker compose up -d'   # 会重建容器
-# 回滚（P0 无持久化数据，直接停/删即可；**永不加 -v**）
-ssh cpu75 'cd /home/liangzhu/trainlive-prod && docker compose down'
-```
-
-常用命令：
-
-```bash
-ssh cpu75 'cd /home/liangzhu/trainlive-prod && docker compose ps'          # 状态
-ssh cpu75 'cd /home/liangzhu/trainlive-prod && docker compose logs -f'     # 日志
-ssh cpu75 'docker logs trainlive-nginx --since 10m 2>&1 | grep rt='       # 看每个请求真实耗时
-ssh cpu75 'curl -sk -o /dev/null -w "%{http_code}\n" https://172.16.12.75:15001/health'
-```
-
-## 5. 证书
-
-| 项 | 值 |
+| 改了什么 | 命令 |
 |---|---|
-| 证书 / 私钥 | `certs/server.crt`（0644） / `certs/server.key`（0600）—— 仅存在于 cpu75，已 gitignore |
-| 主题 | `CN=trainlive.cpu75.internal, O=Internal ML Platform` |
-| 签发者 | **`CN=MLflow Internal CA`**（与 mlflow-prod 同一张 CA，客户端已信任则无需再装） |
-| SAN | `DNS:trainlive.cpu75.internal, DNS:cpu75, IP:172.16.12.75, IP:10.26.15.53, IP:10.13.13.2` |
-| 扩展 | `basicConstraints=critical,CA:FALSE`、`keyUsage=critical,digitalSignature,keyEncipherment`、`extendedKeyUsage=serverAuth` |
-| 有效期 | **2026-10-07 16:49:27 UTC → 2029-01-09 16:49:27 UTC**（= CST 2029-01-10 00:49:27，825 天） |
-| CA 到期 | 2036-09-30 |
-| CA 来源（只读） | `/home/liangzhu/mlflow-prod/certs/{ca.crt,ca.key,ca.srl}` |
+| `server/ web/ archiver/` 代码 | `docker compose build api && docker compose up -d api` |
+| `config/nginx.conf` | `docker exec trainlive-nginx nginx -t && docker exec trainlive-nginx nginx -s reload` |
+| `compose.yaml` | `docker compose up -d`（会按需重建） |
+| `cron/run-scheduler.sh` | `docker compose up -d --force-recreate cron` |
 
-**续签**（证书到期前或 SAN 变更时）：
+回滚：
 
 ```bash
-ssh cpu75 'cd /home/liangzhu/trainlive-prod && rm -f certs/server.crt certs/server.key \
-           && ./scripts/initialize-deployment.sh \
-           && docker compose up -d --force-recreate nginx'
+# 只回退到"静态占位页"（保留数据库与归档）
+ssh cpu75 'cd /home/liangzhu/trainlive-prod && docker compose stop api cron && docker compose up -d nginx'
+# 完全停掉（**永不加 -v**，-v 会删 pg-data 卷 = 全部实验元数据）
+ssh cpu75 'cd /home/liangzhu/trainlive-prod && docker compose down'
+# 恢复数据库（用 cron 每日备份）
+zcat /share/users/liangzhu/trainlive-archive/backup/trainlive_<UTC>.sql.gz | \
+  docker exec -i -e PGPASSWORD="$(ssh cpu75 cat /home/liangzhu/trainlive-prod/secrets/pg_password)" \
+    trainlive-postgres psql -U trainlive -d trainlive
 ```
 
-**客户端信任**：导入内部 CA（cpu75 `/home/liangzhu/mlflow-prod/certs/ca.crt`，或 `scp cpu75:.../ca.crt .`）。
-只装系统信任库对 Python `requests` 无效，需显式设 `REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE` 指向该 `ca.crt`。
+## 4. UI 访问控制（F12：**哪些路径豁免 basic auth**）
 
-> ⚠️ **CA 序列号协调**：`certs/ca.srl` 是从 mlflow-prod **复制**来的副本，本次签发自增了它。
-> 若将来**重新签发 mlflow-prod 的证书**（那边仍持有旧的 `ca.srl`），理论上存在序列号重复的可能。
-> 处理方式：重签 mlflow 证书前先递增其 `ca.srl`（或删除后 `-CAcreateserial`），或统一由一处签发。
-> 另：**严禁改动 `/home/liangzhu/mlflow-prod/` 下任何文件**，本平台的 CA 只用 `cp` 只读复制。
+单一共享只读账号（`secrets/htpasswd`，0600，不入库；明文在 `secrets/htpasswd_password`）。
+应用侧不做用户鉴权，只信任 nginx 注入的 `X-TL-User`（nginx 会覆盖客户端伪造值）。
 
-## 6. 红线（本目录所有操作必须遵守）
+| 路径 | basic auth | 谁在用 / 应用层鉴权 |
+|---|---|---|
+| `/health` | **免** | nginx 本地 200（负载均衡/探测） |
+| `/healthz` | **免** | 应用健康（`{"ok":true,"db":"ok"}`） |
+| `POST /api/v1/time` | **免** | 节点时钟校准（契约规定完全免鉴权） |
+| `POST/PUT /api/v1/runs*`（GET 仍要） | **免** | 节点上报 A1–A8，`require_node`（Bearer） |
+| `POST /api/v1/runs/{id}/blobs` | **免** | 节点上传配置/脚本 blob，Bearer |
+| `POST /api/v1/archive/lease` | **免** | **v1.3** 节点原子领取作业，Bearer |
+| `PUT /api/v1/archive/jobs/{id}/files` | **免** | M6 分块上传，Bearer |
+| `POST /api/v1/archive/jobs/{id}/files/finalize` | **免** | 显式定稿，Bearer |
+| `POST /api/v1/archive/jobs/{id}/progress` \| `/complete` | **免** | M7/M8，Bearer |
+| `POST /api/v1/nodes/{id}/progress` | **免** | 节点进度，Bearer |
+| **`GET /api/v1/archive/jobs`**（M2） | **要** | 服务端对 M2 **无 Bearer 校验** → 豁免即公开；仅 UI/运维用 |
+| **`GET /api/v1/archive/jobs/{id}`**（M3） | **要** | 同上 |
+| `/api/v1/**` 其余（Q1–Q15、M1/M4/M5/M9–M16、O2/O5/O6） | **要** | UI/运维 |
+| `/`（Web UI + `/static`） | **要** | UI |
 
-1. 不修改 `mlflow-prod` 任何文件；不碰 `swanlab-*` / `bld-*` / `token-stats` / `liangzhu_blog` 的任何容器、网络、卷。
-2. 不执行 `docker system prune`；不执行 `docker compose down -v`。
-3. `certs/` 下私钥内容不得出现在任何输出、文档、日志或汇报中（只引用路径）；`certs/` 已在 `.gitignore`。
-4. 端口只选已核实空闲的（`15001` 已核实；`20000/20081` 已被占用，勿用）。
-5. 根盘仅剩约 106 GB、`/share` 为 `hard` 挂载的 NFS —— 大文件与归档走 `/share/users/liangzhu/trainlive-archive/`，数据库永远放本地卷。
+> **节点不得持有 UI 口令**（契约 v1.3 安全边界）：归档 agent 只用 Bearer token，
+> **完全不调用 M2/M3**（作业信息由 `archive/lease` 响应给全）。
+> 若将来服务端给 M2/M3 也加上 Bearer 校验，可把这两个 `location` 的 `auth_basic` 改为 `off`。
 
-## 7. P1 预留（由 Lead 接手，勿在 P0 提前启用）
+## 5. secrets 与证书
 
-- `compose.yaml` 增加 `api`（上游名 **`trainlive-api:8000`**）与 `postgres` 服务；建议拆 `frontend` / `backend(internal: true)` 双网。
-- `config/nginx.conf` 中已备好 `/api/` 与 `/` 的反代段（注释态）：删除 P0 临时的 `503` 段，取消注释即可。
-  `/api/` 反代特意设 `proxy_buffering off`，便于后续 SSE 实时推送。
-- 训练侧（CP0）无公网 PyPI，客户端须为零依赖/纯标准库。
-- **P0 验收证据**见 [P0-ACCEPTANCE.md](P0-ACCEPTANCE.md)。
+| 文件 | 用途 | 权限 |
+|---|---|---|
+| `secrets/htpasswd` | nginx basic auth（apr1） | 0600（**宿主机保持 0600**；容器内由 `entrypoint-nginx.sh` 复制成 `/etc/nginx/htpasswd` 0640 root:nginx 供 worker 读） |
+| `secrets/htpasswd_password` | 上述账号的明文（转交使用者后建议删除） | 0600 |
+| `secrets/pg_password` | PostgreSQL 口令（api 的 DSN 与 postgres 的 `_FILE`） | 0600 |
+| `secrets/admin_token` | `X-TL-Admin-Token`（O3/O4/O6、M1 归档等管理动作） | 0600 |
+| `certs/ca.{crt,key,srl}` | 内部 CA（**从 mlflow-prod 只读复制**） | key/srl 0600 |
+| `certs/server.{crt,key}` | 服务端证书 `CN=trainlive.cpu75.internal` | key 0600 |
+
+证书：SAN `DNS:trainlive.cpu75.internal, DNS:cpu75, IP:172.16.12.75, IP:10.26.15.53, IP:10.13.13.2`，
+含 `extendedKeyUsage=serverAuth`（Apple 平台要求），有效期 **825 天**
+（本次签发：2026-10-07 → 2029-01-09 UTC）。内部 CA 到 2036-09-30。
+
+```bash
+# 续签
+ssh cpu75 'cd /home/liangzhu/trainlive-prod && rm -f certs/server.crt certs/server.key \
+           && ./scripts/initialize-deployment.sh && docker compose up -d --force-recreate nginx'
+# 换口令
+ssh cpu75 'cd /home/liangzhu/trainlive-prod && FORCE=1 ./scripts/make-htpasswd.sh trainlive && docker compose up -d nginx'
+```
+
+> ⚠️ **实机踩坑（2026-10-08 已修）**：compose 的 `secrets:` 在**非 swarm** 模式下是 bind mount，
+> **保留宿主机权限**（`mode:` 被忽略）。htpasswd 宿主 0600/uid 1002 → 容器内 nginx worker(uid 101)
+> 读 `/run/secrets/htpasswd` 报 `Permission denied`，表现为**不带口令 401、带对口令反而 500**（UI 完全登不进）。
+> 修法：`deploy/scripts/entrypoint-nginx.sh` 在容器启动时以 root 复制成 `/etc/nginx/htpasswd`
+> （0640 root:nginx），`auth_basic_user_file` 指向它；宿主机文件权限**不变**。
+
+客户端信任：导入 `/home/liangzhu/mlflow-prod/certs/ca.crt`（与 MLflow 同一张 CA）。
+Python `requests` 不读系统信任库，需显式 `REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE`。
+
+## 6. 定时任务（`trainlive-cron` 容器）
+
+容器内 sleep-loop 调度器（不依赖发行版 cron 包/外网），每日 `03:30` 执行：
+
+1. `pg_dump | gzip` → `/archive/backup/trainlive_<UTC>.sql.gz`，保留 **7 天**；
+2. 保留策略：删 `hw_samples` > **90 天**（`metric_points` 永久、`hw_rollup_1m` 永久，见契约 §6）；
+3. 证书巡检：到期前 **30 天**告警；
+4. 归档水位打印。
+
+```bash
+docker logs trainlive-cron --tail 50          # 看历次任务
+docker compose exec cron bash /scripts/run-scheduler.sh   # 立即手工跑一轮（会进入循环，Ctrl-C 退出）
+```
+
+## 7. 容量与落盘（F10）
+
+| 数据 | 位置 | 说明 |
+|---|---|---|
+| PostgreSQL 数据 | docker 命名卷 `trainlive-prod_pg-data`（**根盘**） | `/share` 是 `nfs4 hard` 挂载，抖动会让写库进程 D 状态；根盘实测余 ~106 GB |
+| 归档 blob（checkpoint 等） | `/share/users/liangzhu/trainlive-archive/artifacts`（1.4 TB 可用） | 重资产才放 NFS；配额 1.0 TB，入队前 `free - needed > 20% × total` 闸门 |
+| 数据库备份 | `/share/.../backup/` | 每日 pg_dump，保留 7 天 |
+| nginx 临时文件 | 容器内 + `proxy_max_temp_file_size 128m` 上限 | 大文件走流式，不落根盘 |
+
+## 8. 排障
+
+```bash
+docker compose ps                                   # 四个容器都应 healthy
+docker compose logs --tail=100 api                  # 应用日志
+docker logs trainlive-nginx --since 10m | grep rt=  # 每请求耗时（rt= 总耗时 / urt= 上游耗时）
+docker compose exec nginx nginx -t                  # 配置语法
+docker compose exec api python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8000/healthz').read())"
+curl -sk -u trainlive:<口令> https://172.16.12.75:15001/api/v1/capabilities | head -c 300
+```
+常见症结：
+- **401 到处是** → 该路径需要 basic auth（见 §4 表）；节点通道用 Bearer，别混用。
+- **`/healthz` 报 db 不通** → postgres 未 healthy 或口令不一致；`docker compose logs postgres`。
+- **归档一直 queued** → 节点 agent 未领（lease），或 nginx 未豁免 `archive/lease`。
+- **归档 `failed` + `checkpoint_not_ready`** → F13 判据没过（tracker 未更新/`.metadata` 缺失/分片数不足），等训练写完再重试。
+
+## 9. 红线
+
+1. 不修改 `mlflow-prod` 任何文件；不碰 `swanlab-*` / `bld-*` / `token-stats` / `liangzhu_blog` 的容器/网络/卷。
+2. 不执行 `docker system prune`；不执行 `docker compose down -v`（会删 `pg-data`）。
+3. `secrets/` 与私钥内容不得出现在输出、文档、日志或汇报里（只引用路径）；目录已 gitignore。
+4. 归档源目录**默认不删**；`delete_source=true` 需 M1 传 `confirm_run_name` == run 名，且节点 agent 显式开 `--allow-delete-source`，删除方式只做 `rename` 为 `*.deleted.<ts>` 保留 24h。
+5. 根盘余量有限（106 GB）：不要把 NFS 内容拷到根盘再传，不要给 api 挂大缓存目录。

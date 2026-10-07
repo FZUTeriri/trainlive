@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import uuid
 
+from psycopg.types.json import Jsonb
+
 from app.db import pool
 from app.models import records as R
 from conftest import (ADMIN, auth, envelope, hw_record, new_node, register_run, send_batch)
@@ -21,8 +23,15 @@ def test_o1_healthz_no_auth(client):
     assert body["ok"] is True and body["db"] == "ok" and body["version"]
 
 
-def test_o2_capabilities(client):
-    body = client.get("/api/v1/capabilities").json()
+def test_o2_capabilities_requires_node_token(client):
+    """v1.3：capabilities 属节点通道 —— 节点只有 Bearer，不允许持有 UI 口令。"""
+    assert client.get("/api/v1/capabilities").status_code == 401
+    assert client.get("/api/v1/capabilities",
+                      headers={"Authorization": "Bearer nope"}).status_code == 401
+    node_id, token = new_node(client, prefix="cap")
+    body = client.get("/api/v1/capabilities", headers=auth(token)).json()
+    assert body["node_id"] == node_id
+    assert "archive.lease_endpoint" in body["features"]
     assert body["schema_version"] == "1.0"
     assert "hw.rollup_1m" in body["features"] and "decimation.lttb" in body["features"]
     assert body["limits"]["max_batch_records"] == 1000
@@ -129,3 +138,45 @@ def test_admin_db_and_migrate(client):
     assert info["counts"]["runs"] >= 0 and "PostgreSQL" in info["postgres"]
     applied = client.post("/api/v1/admin/migrate", headers=ADMIN).json()
     assert isinstance(applied["applied"], list)   # 已迁移 → 空列表
+
+
+def test_o6_defers_deletion_until_rollup_exists(client):
+    """安全性质（保留演练发现）：**没有 rollup 的旧桶绝不先删**。
+
+    场景：历史批量导入的旧样本没有分钟聚合（正常 ingest 会同步生成 rollup）。
+    - `max_backfill_buckets=0` ⇒ 一个桶都不补 ⇒ 一个样本都不删（deferred 保留）；
+    - 默认预算 ⇒ 补齐聚合后删除，且聚合值可从永久层查回。
+    """
+    node_id, token = new_node(client, prefix="def")
+    run = register_run(client, token, node_id=node_id)
+    old_base = R.now_ms() - 100 * 86400_000
+    rows = []
+    for i in range(3):
+        ts = old_base + i * 60_000 * 7          # 三个不同的分钟桶
+        cards = [{"card_id": 0, "util_pct": 70.0 + i, "temp_celsius": 50.0 + i,
+                  "power_watts": 300.0 + i,
+                  "field_ts": {"util_pct": ts, "temp_celsius": ts, "power_watts": ts}}]
+        rows.append((run["run_id"], node_id, i + 1, ts, ts, 5.0, False, Jsonb(cards)))
+    with pool.connect() as conn, conn.cursor() as cur:
+        cur.executemany(
+            """INSERT INTO hw_samples (run_id, node_id, sample_seq, ts_ms, raw_ts_ms,
+                                       interval_s, partial, cards, host, srv_seq)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'{}'::jsonb, nextval('record_seq'))""",
+            rows)
+
+    assert _count("hw_rollup_1m", "run_id = %s", (run["run_id"],)) == 0
+    first = client.post("/api/v1/admin/retention/run",
+                        json={"max_backfill_buckets": 0}, headers=ADMIN).json()
+    assert first["deleted_hw_samples"] == 0
+    assert first["deferred_buckets"] == 3
+    assert _count("hw_samples", "run_id = %s", (run["run_id"],)) == 3
+
+    second = client.post("/api/v1/admin/retention/run", json={}, headers=ADMIN).json()
+    assert second["backfilled_buckets"] >= 3
+    assert second["deleted_hw_samples"] == 3
+    assert second["deferred_buckets"] == 0
+    assert _count("hw_samples", "run_id = %s", (run["run_id"],)) == 0
+    assert _count("hw_rollup_1m", "run_id = %s", (run["run_id"],)) == 3
+    rolled = client.get(f"/api/v1/runs/{run['run_id']}/hw?bucket_s=60&metrics=util_pct"
+                        ).json()["nodes"][node_id]["series"]
+    assert rolled and rolled[0]["points"], "聚合层必须能查回被删除的原始数据"

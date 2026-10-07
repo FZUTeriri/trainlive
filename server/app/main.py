@@ -17,7 +17,7 @@ from fastapi import FastAPI
 from . import __version__
 from .api import archive, datasets, ingest, ops, query
 from .api.errors import install_error_handlers
-from .api.middleware import GzipRequestMiddleware
+from .api.middleware import GzipRequestMiddleware, SlowRequestLogMiddleware
 from .db import migrate, pool, settings
 
 logging.basicConfig(
@@ -51,6 +51,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(SlowRequestLogMiddleware)
 app.add_middleware(GzipRequestMiddleware)
 install_error_handlers(app)
 
@@ -58,6 +59,15 @@ install_error_handlers(app)
 app.include_router(ops.health_router)
 
 # 业务端点统一前缀 /api/v1
+# 节点侧归档通道（docs/03 §5 v1.3「安全边界」）：
+# nginx 需要对下列路径**豁免 basic auth**，因为节点 agent 不允许持有 UI 口令；
+# 应用层对它们一律 `require_node`（Bearer），不是"公开端点"：
+#   POST /api/v1/archive/lease
+#   PUT  /api/v1/archive/jobs/{job_id}/files
+#   POST /api/v1/archive/jobs/{job_id}/files/finalize
+#   POST /api/v1/archive/jobs/{job_id}/progress
+#   POST /api/v1/archive/jobs/{job_id}/complete
+#   POST /api/v1/runs/{run_id}/blobs
 app.include_router(ingest.router, prefix="/api/v1")
 app.include_router(query.router, prefix="/api/v1")
 app.include_router(archive.router, prefix="/api/v1")

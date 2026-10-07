@@ -37,7 +37,14 @@ def _job_response(result: dict) -> dict:
 @router.post("/archive/jobs")
 def create_archive_job(response: Response, payload: dict = Body(...),
                        x_tl_admin_token: str | None = Header(default=None)) -> dict:
-    """入队归档作业。F6 空间闸门；`delete_source=true` 需要管理员 token + run 名二次确认。"""
+    """入队归档作业（docs/03 §2 F6/F13）。
+
+    **管理员 token 的语义边界**（Lead 2026-10-08 裁决）：
+    - `delete_source=false`（默认，只搬不删）→ **不要求** admin token，保证 UI"一键存档"可用；
+    - `delete_source=true`（**唯一不可逆动作**）→ 必须 `X-TL-Admin-Token` **且**
+      `confirm_run_name` 等于 run 名（二次确认），并且在作业校验通过后才执行，
+      源目录先改名保留（`_delete_source`）。
+    """
     asset_id = payload.get("asset_id")
     if not asset_id:
         raise ApiError("invalid_schema", "missing asset_id", status=400)
@@ -81,6 +88,23 @@ def list_archive_jobs(state: str | None = None, asset_id: str | None = None,
                                lease_owner=owner, lease_s=lease_s)
 
 
+# --------------------------------------------------------------------------- v1.3 lease
+@router.post("/archive/lease")
+def lease_job(node_id: str | None = None, lease_s: int = 300,
+              node: dict = Depends(require_node)) -> dict:
+    """节点原子领取一个 `queued` 作业（BST 语义见 docs/03 §5 v1.3）。
+
+    - **Bearer + `require_node`**：agent 不需要也不允许持有 UI 的 basic-auth 口令；
+    - `FOR UPDATE SKIP LOCKED` 保证多 agent 并发领取不重复；
+    - 响应带 `resume.files[{relpath,bytes_done,done}]`，agent 据此跳过已传完的文件
+      （幂等续传）；无作业时 `{"job": null}`。
+    """
+    if node_id and node_id != node["node_id"]:
+        raise ApiError("forbidden_node", "token does not belong to this node", status=403)
+    target = node_id or node["node_id"]
+    return Q.lease_archive_job(node_id=target, lease_owner=target, lease_s=lease_s)
+
+
 # --------------------------------------------------------------------------- M3
 @router.get("/archive/jobs/{job_id}")
 def get_archive_job(job_id: str) -> dict:
@@ -112,21 +136,41 @@ def retry_archive_job(job_id: str, payload: dict = Body(default={}),
 # --------------------------------------------------------------------------- M6
 @router.put("/archive/jobs/{job_id}/files")
 def upload_job_file(job_id: str, relpath: str = Query(...), offset: int = Query(default=0),
+                    probe: int = Query(default=0), link_to: str | None = Query(default=None),
                     body: bytes = Depends(request_body),
                     content_range: str | None = Header(default=None),
                     node: dict = Depends(require_node)) -> dict:
-    """分块上传（断点续传）：服务端先写 `.trainlive-tmp/<relpath>.part`。"""
+    """分块上传（docs/03 §5 v1.3 三种语义）。
+
+    1. `link_to=<relpath>`：空体 + 硬链接还原（**零字节传输**，F5 去重验收前提）；
+    2. `probe=1`（或空体且无 `link_to`）：**非破坏性探针**，只返回 `next_offset`/`done`；
+    3. 否则为分块写入：`offset>0` 必须与已收字节严格相等，否则 `409 offset_mismatch`。
+
+    一律不碰 nginx 的 basic auth（节点用 Bearer，见契约 §5「安全边界」）。
+    """
     job = Q.get_archive_job(job_id)
     if not job:
         raise ApiError("not_found", f"job {job_id} not found", status=404)
     if job.get("node_id") and job["node_id"] != node["node_id"]:
         raise ApiError("forbidden_node", "token does not belong to this job's node", status=403)
-    if content_range:
-        offset = _parse_content_range_offset(content_range, default=offset)
-    result = Q.upload_job_chunk(job_id, relpath=relpath, offset=offset, data=body)
-    if "error" in result:
+
+    if link_to:
+        if body:
+            raise ApiError("invalid_schema",
+                           "link_to requires an empty body (hard link transfers no bytes)",
+                           status=400)
+        result = Q.link_job_file(job_id, relpath=relpath, link_to=link_to)
+    elif probe or not body:
+        result = Q.probe_job_file(job_id, relpath=relpath)
+    else:
+        if content_range:
+            offset = _parse_content_range_offset(content_range, default=offset)
+        result = Q.upload_job_chunk(job_id, relpath=relpath, offset=offset, data=body)
+
+    if isinstance(result.get("error"), dict):
         raise ApiError(result["error"]["code"], result["error"]["message"],
-                       status=result.get("status", 400))
+                       status=result.get("status", 400),
+                       detail=result["error"].get("detail"))
     return result
 
 

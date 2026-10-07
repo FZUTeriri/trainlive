@@ -64,6 +64,22 @@ def _b64d(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + pad)
 
 
+@contextmanager
+def _use(cur=None):
+    """复用外层游标，或自建一条连接。
+
+    **为什么必须有它**：一个请求里嵌套取两条连接（外层持有 + 内层再借）在并发下会把
+    连接池锁死 —— 10 个并发请求各持 1 条再各要 1 条，池上限 8 时谁都拿不到第二条，
+    只能等 `psycopg_pool` 的 10 s 超时（负载演练实测：Q9 p50 = 10028 ms、10 次 PoolTimeout）。
+    规则：**每个公开读函数只取一次连接**，内部助手一律通过 `cur=` 复用。
+    """
+    if cur is not None:
+        yield cur
+    else:
+        with pool.connect() as conn, conn.cursor() as own:
+            yield own
+
+
 def encode_cursor(payload: dict) -> str:
     return _b64e(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode())
 
@@ -94,8 +110,92 @@ def run_status(row: dict, *, now: int | None = None) -> str:
     return status
 
 
+def avg_util_from_cards(cards: list[dict] | None) -> float | None:
+    """"当前卡利用率" = 最新一次采样里**所有非 null** `util_pct` 的算术平均。
+
+    - 与 `GET /nodes/hw/latest`（Q13）的 `avg_util_pct` **同一口径**（同一实现）；
+    - 一个都取不到 → `None`（**不返回 0**：0 表示"卡确实空闲"，`None` 表示"没采到"）；
+    - 服务端按 F3 做了"字段级最后已知值"合并，所以 T1 采样里也会带上 T2 通道
+      最后一次的 `util_pct`（各自带 ts），这里读到的是该 run 的最新已知利用率。
+    """
+    values = [c.get("util_pct") for c in (cards or []) if c.get("util_pct") is not None]
+    if not values:
+        return None
+    return round(sum(float(v) for v in values) / len(values), 2)
+
+
+# Q1 列表页/模板直接消费的计数器键：**恒存在且为 int**（缺失补 0，绝不省略）
+RUN_COUNTER_KEYS = ("expected_missing", "missing_total", "dropped_total",
+                    "parse_miss_total", "records_applied", "batches_total")
+
+
+def _as_int(value, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return int(value)
+    try:
+        return int(float(str(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(value, default: float = 0.0) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize_run_counters(raw) -> dict:
+    """把客户端上报的 `counters` 归一成**稳定形状**（web-ui 的模板直接取字段）。
+
+    真机教训：只上报过 1 批的最小 run，`counters` 只有 `{batches_total, records_applied}`，
+    模板 `run.counters.parse_miss_total | fmt_int` 直接 500（jinja UndefinedError）。
+    因此这里保证 `RUN_COUNTER_KEYS` 恒存在；`expected_missing` 恒为 dict（按 stream）。
+    """
+    counters = dict(raw) if isinstance(raw, dict) else {}
+    expected_missing = counters.get("expected_missing")
+    expected_missing = ({str(k): _as_int(v) for k, v in expected_missing.items()}
+                        if isinstance(expected_missing, dict) else {})
+    counters["expected_missing"] = expected_missing
+    counters["missing_total"] = max(_as_int(counters.get("missing_total")),
+                                    sum(expected_missing.values()))
+    counters["dropped_total"] = max(_as_int(counters.get("dropped_total")),
+                                    _as_int(counters.get("records_dropped_total")))
+    counters["parse_miss_total"] = _as_int(counters.get("parse_miss_total"))
+    counters["records_applied"] = _as_int(counters.get("records_applied"))
+    counters["batches_total"] = _as_int(counters.get("batches_total"))
+    return counters
+
+
+def run_health(counters: dict, *, status: str) -> dict:
+    """采集健康角标（docs/02 §5.6 口径），**恒为对象**（不是 null）。
+
+    - `ok`：无缺口无丢弃；`warn`：有缺口/丢弃/解析失败但丢点率 < 1%；`bad`：丢点率 ≥ 1% 或 stale。
+    - 无任何数据（最小 run）→ `{"label":"ok","missing_total":0,"lost":0,...}`。
+    """
+    missing = counters["missing_total"]
+    dropped = counters["dropped_total"]
+    lost = missing + dropped
+    seen = counters["records_applied"] + lost
+    ratio = (lost / seen) if seen else 0.0
+    if status == "stale" or ratio >= 0.01:
+        label = "bad"
+    elif lost > 0 or counters["parse_miss_total"] > 0:
+        label = "warn"
+    else:
+        label = "ok"
+    return {"label": label, "missing_total": missing, "dropped_total": dropped,
+            "parse_miss_total": counters["parse_miss_total"], "lost": lost,
+            "loss_ratio": round(ratio, 6)}
+
+
 def _run_brief(row: dict, *, now: int | None = None) -> dict:
     status = run_status(row, now=now)
+    counters = normalize_run_counters(row.get("counters"))
     return {
         "run_id": row["run_id"],
         "client_run_id": row.get("client_run_id"),
@@ -111,13 +211,24 @@ def _run_brief(row: dict, *, now: int | None = None) -> dict:
         "finished_at": R.iso_from_ms(_ms(row.get("finished_at_ms"))),
         "finished_at_unix_ms": _ms(row.get("finished_at_ms")),
         "last_heartbeat_unix_ms": _ms(row.get("last_heartbeat_ms")),
-        "duration_s": row.get("duration_s"),
+        # 模板 `| fmt_duration` 直接消费 → 恒为数值：running 时用 (now - started) 实时算
+        "duration_s": _as_float(
+            row.get("duration_s") if row.get("duration_s") is not None
+            else max(0, (int(row.get("finished_at_ms") or (now or R.now_ms()))
+                         - int(row.get("started_at_ms") or 0)) / 1000.0)
+        ),
+        # 列表页不逐 run 算 ETA（Q2 详情页给精确值）；模板 `| fmt_duration` 要求非 null
+        "eta_s": _as_float(row.get("eta_s"), 0.0),
         "last_step": row.get("last_step"),
         "total_steps": row.get("total_steps"),
         "last_loss": row.get("last_loss"),
         "best_val_loss": row.get("best_val_loss"),
         "tags": row.get("tags") or {},
-        "counters": row.get("counters") or {},
+        # 形状稳定：counters 恒含 RUN_COUNTER_KEYS；health 恒为对象
+        "counters": counters,
+        "health": run_health(counters, status=status),
+        # 追加（append-only）：列表页"卡利用率"列；取不到为 null（不是 0）
+        "latest_util_pct": avg_util_from_cards(row.get("latest_hw_cards")),
         "progress_pct": (
             round(100.0 * row["last_step"] / row["total_steps"], 2)
             if row.get("last_step") is not None and row.get("total_steps")
@@ -230,14 +341,25 @@ def list_nodes() -> list[dict]:
         rows = cur.execute(
             """SELECT n.*,
                       (SELECT count(*) FROM hw_samples h WHERE h.node_id = n.node_id) AS hw_rows,
-                      (SELECT max(ts_ms) FROM hw_samples h WHERE h.node_id = n.node_id) AS hw_last_ms
-               FROM nodes n ORDER BY n.node_id"""
+                      (SELECT max(ts_ms) FROM hw_samples h WHERE h.node_id = n.node_id) AS hw_last_ms,
+                      hw.cards AS hw_cards, hw.host AS hw_host, hw.interval_s AS hw_interval_s
+               FROM nodes n
+               LEFT JOIN LATERAL (
+                   SELECT cards, host, interval_s FROM hw_samples h
+                   WHERE h.node_id = n.node_id ORDER BY h.ts_ms DESC LIMIT 1
+               ) hw ON TRUE
+               ORDER BY n.node_id"""
         ).fetchall()
     out = []
     for row in rows:
         snap = row.get("sys_snapshot") or {}
         accel = (snap or {}).get("accelerator") or {}
         last_seen = _ms(row.get("last_seen_ms")) or _ms(row.get("hw_last_ms"))
+        hw_host = row.get("hw_host") or {}
+        hw_cards = row.get("hw_cards") or []
+        hbm_values = [c.get("hbm_used_pct") for c in hw_cards
+                      if c.get("hbm_used_pct") is not None]
+        mounts = snap.get("mounts") or []
         out.append({
             "node_id": row["node_id"],
             "hostname": row.get("hostname"),
@@ -249,10 +371,39 @@ def list_nodes() -> list[dict]:
             "last_seen": R.iso_from_ms(last_seen),
             "online": bool(last_seen and now - last_seen < settings.stale_after_ms()),
             "npu_model": accel.get("model"),
-            "npu_count": accel.get("count"),
+            # 模板 `| fmt_int` / `| fmt_pct` 直接消费 → 恒为数值
+            "npu_count": _as_int(accel.get("count")),
+            "avg_util_pct": _as_float(avg_util_from_cards(hw_cards), 0.0),
+            "avg_hbm_pct": (round(sum(hbm_values) / len(hbm_values), 2) if hbm_values else 0.0),
+            "has_hw": bool(hw_cards),
+            "interval_s": row.get("hw_interval_s"),
+            "age_s": (round((now - int(row["hw_last_ms"])) / 1000.0, 1)
+                      if row.get("hw_last_ms") else None),
+            # hardware.html 里 `node.disk.free_bytes`（有 `is not none` 判断，可为 null）
+            "disk": {
+                "free_bytes": (hw_host.get("local_disk_free_bytes")
+                               if hw_host.get("local_disk_free_bytes") is not None
+                               else (mounts[0].get("free_bytes") if mounts else None)),
+                "total_bytes": (hw_host.get("local_disk_total_bytes")
+                                if hw_host.get("local_disk_total_bytes") is not None
+                                else (mounts[0].get("size_bytes") if mounts else None)),
+            },
+            # 实时 + 静态合并：模板既用 `node.host.cpu_util_pct`（实时）也用 `node.hostname`
+            "host": {
+                "cpu_util_pct": hw_host.get("cpu_util_pct"),
+                "mem_used_pct": (round(100.0 * hw_host["mem_used_mb"] / hw_host["mem_total_mb"], 2)
+                                 if hw_host.get("mem_used_mb") and hw_host.get("mem_total_mb")
+                                 else None),
+                "mem_used_mb": hw_host.get("mem_used_mb"),
+                "mem_total_mb": hw_host.get("mem_total_mb"),
+                "load1": hw_host.get("load1"),
+                "os": (snap.get("host") or {}).get("os"),
+                "arch": (snap.get("host") or {}).get("arch"),
+                "cpu_model": (snap.get("host") or {}).get("cpu_model"),
+                "cpu_cores": (snap.get("host") or {}).get("cpu_cores"),
+            },
             "driver_version": ((snap or {}).get("software") or {}).get("driver_version"),
             "cann_version": ((snap or {}).get("software") or {}).get("cann_version"),
-            "host": (snap or {}).get("host"),
             "hw_samples": row.get("hw_rows"),
             "tags": row.get("tags") or {},
             "sys_snapshot": snap or None,
@@ -479,23 +630,25 @@ def apply_metrics(cur, *, run_id: str, rec: dict, ts_ms: int) -> int:
         ).fetchone()
         if row:
             written += 1
-    # Q1 列表用的反规范化（每批只算一次，代价 O(1)）
-    cur.execute(
-        """UPDATE runs SET last_loss = (
-               SELECT value FROM metric_points
-               WHERE run_id = %(rid)s AND metric = 'train/loss'
-               ORDER BY step DESC LIMIT 1)
-           WHERE run_id = %(rid)s""",
-        {"rid": run_id},
-    )
-    cur.execute(
-        """UPDATE runs SET best_val_loss = (
-               SELECT min(value) FROM metric_points
-               WHERE run_id = %(rid)s AND metric = 'val/loss')
-           WHERE run_id = %(rid)s""",
-        {"rid": run_id},
-    )
+    # 注意：Q1 列表用的 `last_loss` / `best_val_loss` 反规范化**不在**这里做 ——
+    # 早期实现是"每条 metrics 记录 2 条 UPDATE"，1000 条记录的批会产生 2000 次多余写
+    # （负载演练实测：1000 条批 4.2–5.9 s）。现在由调用方在**批级**调用
+    # `refresh_run_metric_summary()`，一次批只有 1 条 UPDATE。
     return written
+
+
+def refresh_run_metric_summary(cur, run_id: str) -> None:
+    """批级刷新 run 的指标摘要（Q1 列表列）。一条语句、两个子查询。"""
+    cur.execute(
+        """UPDATE runs SET
+               last_loss = (SELECT value FROM metric_points
+                            WHERE run_id = %(rid)s AND metric = 'train/loss'
+                            ORDER BY step DESC LIMIT 1),
+               best_val_loss = (SELECT min(value) FROM metric_points
+                                WHERE run_id = %(rid)s AND metric = 'val/loss')
+           WHERE run_id = %(rid)s""",
+        {"rid": run_id},
+    )
 
 
 def apply_event(cur, *, run_id: str, rec: dict, ts_ms: int) -> int:
@@ -845,17 +998,18 @@ def sync_key_params(cur, run_id: str, *, force: bool = False) -> dict | None:
 # ===========================================================================
 # 读路径：Q1–Q15
 # ===========================================================================
+# 排序键（**带表别名 `r.`**：Q1 的 SQL 现在是 runs r LEFT JOIN LATERAL hw_samples）
+# 注意：NULL 的 last_loss 必须参与排序与游标比较（否则分页会静默丢行）
 _SORT_COLUMNS = {
-    "started_at": "started_at_ms",
-    "started_at_ms": "started_at_ms",
-    # NULL 的 last_loss 必须参与排序与游标比较（否则分页会静默丢行）
-    "loss": "COALESCE(last_loss, -1e308)",
-    "last_loss": "COALESCE(last_loss, -1e308)",
-    "duration": "COALESCE(duration_s, (COALESCE(finished_at_ms, %(now)s) - started_at_ms)/1000.0)",
-    "duration_s": "COALESCE(duration_s, (COALESCE(finished_at_ms, %(now)s) - started_at_ms)/1000.0)",
-    "last_step": "COALESCE(last_step, 0)",
-    "run_name": "run_name",
-    "size": "started_at_ms",
+    "started_at": "r.started_at_ms",
+    "started_at_ms": "r.started_at_ms",
+    "loss": "COALESCE(r.last_loss, -1e308)",
+    "last_loss": "COALESCE(r.last_loss, -1e308)",
+    "duration": "COALESCE(r.duration_s, (COALESCE(r.finished_at_ms, %(now)s) - r.started_at_ms)/1000.0)",
+    "duration_s": "COALESCE(r.duration_s, (COALESCE(r.finished_at_ms, %(now)s) - r.started_at_ms)/1000.0)",
+    "last_step": "COALESCE(r.last_step, 0)",
+    "run_name": "r.run_name",
+    "size": "r.started_at_ms",
 }
 
 
@@ -865,55 +1019,63 @@ def list_runs(*, project: str | Sequence[str] | None = None, status: str | None 
               sort: str = "started_at", order: str = "desc",
               limit: int = 50, cursor: str | None = None) -> dict:
     limit = max(1, min(int(limit or 50), 500))
-    sort_key = _SORT_COLUMNS.get(sort or "started_at", "started_at_ms")
+    sort_key = _SORT_COLUMNS.get(sort or "started_at", "r.started_at_ms")
     direction = "ASC" if str(order).lower() == "asc" else "DESC"
     where: list[str] = []
     params: dict[str, Any] = {"limit": limit + 1, "now": R.now_ms()}
     if project:
         projects = [project] if isinstance(project, str) else list(project)
-        where.append("project = ANY(%(projects)s::text[])")
+        where.append("r.project = ANY(%(projects)s::text[])")
         params["projects"] = projects
     if status:
         if status == "stale":
-            where.append(
-                "status = 'running' AND COALESCE(last_heartbeat_ms, started_at_ms) < %(stale_before)s"
-            )
+            where.append("r.status = 'running' AND "
+                         "COALESCE(r.last_heartbeat_ms, r.started_at_ms) < %(stale_before)s")
             params["stale_before"] = R.now_ms() - settings.stale_after_ms()
         else:
-            where.append("status = %(status)s")
+            where.append("r.status = %(status)s")
             params["status"] = status
     if node_id:
-        where.append("(node_id = %(node_id)s OR nodes @> %(node_json)s::jsonb)")
+        where.append("(r.node_id = %(node_id)s OR r.nodes @> %(node_json)s::jsonb)")
         params["node_id"] = node_id
         params["node_json"] = json.dumps([{"node_id": node_id}])
     if q:
-        where.append("(run_name ILIKE %(q)s OR client_run_id ILIKE %(q)s OR project ILIKE %(q)s)")
+        where.append("(r.run_name ILIKE %(q)s OR r.client_run_id ILIKE %(q)s "
+                     "OR r.project ILIKE %(q)s)")
         params["q"] = f"%{q}%"
     if started_after_ms:
-        where.append("started_at_ms >= %(after)s")
+        where.append("r.started_at_ms >= %(after)s")
         params["after"] = int(started_after_ms)
     if started_before_ms:
-        where.append("started_at_ms <= %(before)s")
+        where.append("r.started_at_ms <= %(before)s")
         params["before"] = int(started_before_ms)
 
     cur_payload = decode_cursor(cursor)
     if cur_payload and cur_payload.get("k") is not None:
         # 游标 = (排序键, run_id)；升序/降序都要稳定（没有它会重复/丢行）
         cmp_op = ">" if direction == "ASC" else "<"
-        where.append(
-            f"({sort_key}, run_id) {cmp_op} (%(ck)s, %(cid)s)"
-        )
+        where.append(f"({sort_key}, r.run_id) {cmp_op} (%(ck)s, %(cid)s)")
         params["ck"] = cur_payload["k"]
         params["cid"] = cur_payload["id"]
 
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+    # LATERAL：取该 run 最新一次硬件采样，供 `_run_brief` 的 `latest_util_pct`（追加字段）。
+    # 依赖索引 `hw_samples_run_ts_idx (run_id, ts_ms DESC)`（migrations/004），
+    # 否则 5000 run 的列表会逐 run 扫描。没有硬件数据的 run 该列为 NULL。
     sql = (
-        f"SELECT * FROM runs {where_sql} "
-        f"ORDER BY {sort_key} {direction}, run_id {direction} LIMIT %(limit)s"
+        f"""SELECT r.*, hw.cards AS latest_hw_cards
+            FROM runs r
+            LEFT JOIN LATERAL (
+                SELECT cards FROM hw_samples h
+                WHERE h.run_id = r.run_id ORDER BY h.ts_ms DESC LIMIT 1
+            ) hw ON TRUE
+            {where_sql}
+            ORDER BY {sort_key} {direction}, r.run_id {direction} LIMIT %(limit)s"""
     )
+    count_sql = f"SELECT count(*) AS n FROM runs r {where_sql}"
     with pool.connect() as conn, conn.cursor() as cur:
         rows = cur.execute(sql, params).fetchall()
-        total = cur.execute(f"SELECT count(*) AS n FROM runs {where_sql}", params).fetchone()["n"]
+        total = cur.execute(count_sql, params).fetchone()["n"]
 
     has_more = len(rows) > limit
     rows = rows[:limit]
@@ -931,31 +1093,37 @@ def list_runs(*, project: str | Sequence[str] | None = None, status: str | None 
 
 
 def _cursor_key(row: dict, sort_key: str) -> Any:
-    if sort_key.startswith("COALESCE(last_loss"):
+    if "last_loss" in sort_key:
         return float(row.get("last_loss") if row.get("last_loss") is not None else -1e308)
-    if sort_key.startswith("COALESCE(duration_s"):
+    if "duration_s" in sort_key:
         duration = row.get("duration_s")
         if duration is None:
             finished = row.get("finished_at_ms") or R.now_ms()
             duration = (int(finished) - int(row["started_at_ms"])) / 1000.0
         return float(duration)
-    if sort_key == "COALESCE(last_step, 0)":
+    if "last_step" in sort_key:
         return int(row.get("last_step") or 0)
-    value = row.get(sort_key)
+    value = row.get("run_name" if "run_name" in sort_key else "started_at_ms")
     if isinstance(value, (int, float)) or value is None:
         return value
     return str(value)
 
 
-def get_run_row(run_id: str) -> dict | None:
-    with pool.connect() as conn, conn.cursor() as cur:
+def get_run_row(run_id: str, *, cur=None) -> dict | None:
+    with _use(cur) as cur:
         return cur.execute("SELECT * FROM runs WHERE run_id = %s", (run_id,)).fetchone()
 
 
 def get_run(run_id: str) -> dict | None:
-    row = get_run_row(run_id)
-    if not row:
-        return None
+    # 一个请求 = 一条连接（所有子查询复用同一个游标）
+    with _use(None) as cur:
+        row = get_run_row(run_id, cur=cur)
+        if not row:
+            return None
+        latest_hw = get_run_hw_latest(run_id, cur=cur)
+        asset_summary = _asset_summary(run_id, cur=cur)
+        dataset_refs = _dataset_refs(run_id, row.get("config") or {}, cur=cur)
+        eta_s = _eta_s(run_id, row, cur=cur)
     now = R.now_ms()
     brief = _run_brief(row, now=now)
     brief.update({
@@ -965,17 +1133,22 @@ def get_run(run_id: str) -> dict | None:
         "expected": row.get("expected") or {},
         "final": row.get("final") or {},
         "summary": row.get("summary") or {},
-        "latest_hw": get_run_hw_latest(run_id),
-        "asset_summary": _asset_summary(run_id),
-        "dataset_refs": _dataset_refs(run_id, row.get("config") or {}),
-        "eta_s": _eta_s(run_id, row),
+        "latest_hw": latest_hw,
+        "asset_summary": asset_summary,
+        "dataset_refs": dataset_refs,
+        "eta_s": _as_float(eta_s, 0.0),   # 模板 `| fmt_duration` 要求非 null
         "finish_count": row.get("finish_count", 0),
     })
+    # 详情页与列表页同口径（Q13 的 avg_util_pct 实现）
+    nodes_hw = (brief.get("latest_hw") or {}).get("nodes") or {}
+    utils = [n["aggregate"]["avg_util_pct"] for n in nodes_hw.values()
+             if (n.get("aggregate") or {}).get("avg_util_pct") is not None]
+    brief["latest_util_pct"] = round(sum(utils) / len(utils), 2) if utils else None
     return brief
 
 
-def _asset_summary(run_id: str) -> dict:
-    with pool.connect() as conn, conn.cursor() as cur:
+def _asset_summary(run_id: str, *, cur=None) -> dict:
+    with _use(cur) as cur:
         row = cur.execute(
             """SELECT count(*) AS n, COALESCE(sum(size_bytes),0) AS total_bytes,
                       COALESCE(sum(CASE WHEN archive ->> 'state' = 'archived' THEN 1 ELSE 0 END),0) AS archived
@@ -986,11 +1159,11 @@ def _asset_summary(run_id: str) -> dict:
             "archived_count": int(row["archived"])}
 
 
-def _dataset_refs(run_id: str, config: dict) -> list[dict]:
+def _dataset_refs(run_id: str, config: dict, *, cur=None) -> list[dict]:
     key_params = (config or {}).get("key_params") or {}
     hints = [v for k, v in key_params.items()
              if isinstance(v, str) and ("dataset" in k or k.endswith("_dir"))]
-    with pool.connect() as conn, conn.cursor() as cur:
+    with _use(cur) as cur:
         rows = cur.execute(
             """SELECT dataset_id, name, role, path FROM datasets
                WHERE run_id = %s OR (%s::text[] IS NOT NULL AND path = ANY(%s::text[]))""",
@@ -1000,12 +1173,12 @@ def _dataset_refs(run_id: str, config: dict) -> list[dict]:
              "path": r["path"]} for r in rows]
 
 
-def _eta_s(run_id: str, row: dict) -> float | None:
+def _eta_s(run_id: str, row: dict, *, cur=None) -> float | None:
     last_step = row.get("last_step")
     total = row.get("total_steps")
     if not last_step or not total or last_step >= total:
         return None
-    with pool.connect() as conn, conn.cursor() as cur:
+    with _use(cur) as cur:
         points = cur.execute(
             """SELECT value FROM metric_points
                WHERE run_id = %s AND metric = 'train/iteration_time_ms'
@@ -1177,7 +1350,7 @@ def _lttb(points: list[list[float]], threshold: int, value_index: int = 1) -> li
 # ------------------------------------------------------------------ 硬件
 def _fetch_hw_rows(run_id: str | None, *, node_id: str | None = None,
                    from_ts_ms: int | None = None, to_ts_ms: int | None = None,
-                   limit_rows: int = 4000) -> list[dict]:
+                   limit_rows: int = 4000, cur=None) -> list[dict]:
     where: list[str] = []
     params: dict[str, Any] = {"limit": limit_rows}
     if run_id:
@@ -1193,7 +1366,7 @@ def _fetch_hw_rows(run_id: str | None, *, node_id: str | None = None,
         where.append("ts_ms <= %(to_ts)s")
         params["to_ts"] = int(to_ts_ms)
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-    with pool.connect() as conn, conn.cursor() as cur:
+    with _use(cur) as cur:
         return cur.execute(
             f"""SELECT run_id, node_id, sample_seq, ts_ms, interval_s, partial, cards, host
                 FROM hw_samples {where_sql}
@@ -1203,7 +1376,7 @@ def _fetch_hw_rows(run_id: str | None, *, node_id: str | None = None,
 
 
 def _rollup_rows(run_id: str | None, *, node_id: str | None, bucket_s: int,
-                 from_ts_ms: int | None, to_ts_ms: int | None, limit_rows: int = 4000) -> list[dict]:
+                 from_ts_ms: int | None, to_ts_ms: int | None, limit_rows: int = 4000, cur=None) -> list[dict]:
     where = []
     params: dict[str, Any] = {"limit": limit_rows}
     if run_id:
@@ -1219,7 +1392,7 @@ def _rollup_rows(run_id: str | None, *, node_id: str | None, bucket_s: int,
         where.append("bucket_start_ms <= %(to_ts)s")
         params["to_ts"] = int(to_ts_ms)
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-    with pool.connect() as conn, conn.cursor() as cur:
+    with _use(cur) as cur:
         rows = cur.execute(
             f"""SELECT run_id, node_id, bucket_start_ms, n_samples, cards, host
                 FROM hw_rollup_1m {where_sql}
@@ -1335,12 +1508,15 @@ def get_run_hw(run_id: str, *, node_id: str | None = None, cards: Sequence[int] 
     metrics = list(metrics) if metrics else list(DEFAULT_HW_METRICS)
     max_points = max(2, min(int(max_points or 2000), 20000))
     bucket = 0 if str(bucket_s) in ("raw", "0", "None", "none") else int(bucket_s)
-    if bucket:
-        rows = _rollup_rows(run_id, node_id=node_id, bucket_s=bucket,
-                            from_ts_ms=from_ts_ms, to_ts_ms=to_ts_ms)
-    else:
-        rows = _fetch_hw_rows(run_id, node_id=node_id, from_ts_ms=from_ts_ms,
-                              to_ts_ms=to_ts_ms)
+    with _use(None) as cur:
+        if bucket:
+            rows = _rollup_rows(run_id, node_id=node_id, bucket_s=bucket,
+                                from_ts_ms=from_ts_ms, to_ts_ms=to_ts_ms, cur=cur)
+        else:
+            rows = _fetch_hw_rows(run_id, node_id=node_id, from_ts_ms=from_ts_ms,
+                                  to_ts_ms=to_ts_ms, cur=cur)
+        gaps = _hw_gaps(run_id, node_id=node_id, from_ts_ms=from_ts_ms,
+                        to_ts_ms=to_ts_ms, cur=cur)
     # 行数超过预算 → 先按行抽稀，再做逐序列降采样（避免几万个点进 Python/浏览器）
     stride = max(1, math.ceil(len(rows) / max_points)) if rows else 1
     if stride > 1:
@@ -1404,7 +1580,7 @@ def get_run_hw(run_id: str, *, node_id: str | None = None, cards: Sequence[int] 
         "interval_s": next((n["interval_s"] for n in nodes.values()), None),
         "cards": sorted({c for n in nodes.values() for c in n["cards"]}),
         "nodes": nodes,
-        "gaps": _hw_gaps(run_id, node_id=node_id, from_ts_ms=from_ts_ms, to_ts_ms=to_ts_ms),
+        "gaps": gaps,
     }
 
 
@@ -1439,9 +1615,9 @@ def _aggregate_series(series: list[dict]) -> list[dict]:
 
 
 def _hw_gaps(run_id: str | None, *, node_id: str | None = None,
-             from_ts_ms: int | None = None, to_ts_ms: int | None = None) -> list[dict]:
+             from_ts_ms: int | None = None, to_ts_ms: int | None = None, cur=None) -> list[dict]:
     rows = _fetch_hw_rows(run_id, node_id=node_id, from_ts_ms=from_ts_ms,
-                          to_ts_ms=to_ts_ms, limit_rows=20000)
+                          to_ts_ms=to_ts_ms, limit_rows=20000, cur=cur)
     gaps: list[dict] = []
     per_node: dict[str, list[dict]] = {}
     for row in rows:
@@ -1462,8 +1638,31 @@ def _hw_gaps(run_id: str | None, *, node_id: str | None = None,
     return gaps[:200]
 
 
-def get_run_hw_latest(run_id: str) -> dict | None:
-    with pool.connect() as conn, conn.cursor() as cur:
+def _freshness_summary(cards: list[dict], now: int) -> dict:
+    """按**指标族**汇总新鲜度（F3 v1.1：T1/T2/T3 交错上报，字段新旧不一）。
+
+    返回 `{metric: {"age_s": 最旧那次的年龄, "ts_unix_ms": 最早观测时刻, "cards": 覆盖卡数}}`。
+    取"最旧"是刻意的：UI 要显示的是"这个指标最坏情况下有多旧"，不是平均值。
+    """
+    summary: dict[str, dict] = {}
+    for card in cards or []:
+        for metric, observed in (card.get("field_ts") or {}).items():
+            observed = int(observed)
+            entry = summary.get(metric)
+            if entry is None:
+                summary[metric] = {"ts_unix_ms": observed,
+                                   "age_s": round((now - observed) / 1000.0, 1),
+                                   "cards": 1}
+            else:
+                entry["cards"] += 1
+                if observed < entry["ts_unix_ms"]:
+                    entry["ts_unix_ms"] = observed
+                    entry["age_s"] = round((now - observed) / 1000.0, 1)
+    return summary
+
+
+def get_run_hw_latest(run_id: str, *, cur=None) -> dict | None:
+    with _use(cur) as cur:
         rows = cur.execute(
             """SELECT DISTINCT ON (node_id) node_id, sample_seq, ts_ms, interval_s, partial, cards, host
                FROM hw_samples WHERE run_id = %s
@@ -1498,10 +1697,11 @@ def get_run_hw_latest(run_id: str) -> dict | None:
             "partial": row["partial"],
             "card_count": len(cards),
             "cards": cards,
-            "field_age_s": field_age_s,
+            "field_age_s": field_age_s,          # 每卡每字段：{card_id: {field: age_s}}
+            "freshness": _freshness_summary(cards, now),   # 按指标族的最坏新鲜度
             "host": row["host"] or {},
             "aggregate": {
-                "avg_util_pct": round(sum(utils) / len(utils), 2) if utils else None,
+                "avg_util_pct": avg_util_from_cards(cards),
                 "max_temp_celsius": max(temps) if temps else None,
                 "sum_power_watts": round(sum(powers), 1) if powers else None,
                 "sum_hbm_used_mb": round(sum(hbm), 1) if hbm else None,
@@ -1511,13 +1711,13 @@ def get_run_hw_latest(run_id: str) -> dict | None:
     return {"run_id": run_id, "nodes": nodes}
 
 
-def list_nodes_hw_latest(*, node_ids: Sequence[str] | None = None) -> dict:
+def list_nodes_hw_latest(*, node_ids: Sequence[str] | None = None, cur=None) -> dict:
     params: dict[str, Any] = {}
     where = ""
     if node_ids:
         where = "WHERE node_id = ANY(%(ids)s::text[])"
         params["ids"] = list(node_ids)
-    with pool.connect() as conn, conn.cursor() as cur:
+    with _use(cur) as cur:
         rows = cur.execute(
             f"""SELECT DISTINCT ON (node_id) node_id, run_id, sample_seq, ts_ms, interval_s,
                        partial, cards, host
@@ -1540,8 +1740,24 @@ def list_nodes_hw_latest(*, node_ids: Sequence[str] | None = None) -> dict:
             "partial": row["partial"],
             "card_count": len(cards),
             "cards": cards,
+            "field_age_s": {
+                str(c["card_id"]): {
+                    field: round((now - int(observed)) / 1000.0, 1)
+                    for field, observed in (c.get("field_ts") or {}).items()
+                }
+                for c in cards
+            },
+            "freshness": _freshness_summary(cards, now),
             "host": row["host"] or {},
-            "avg_util_pct": round(sum(utils) / len(utils), 2) if utils else None,
+            # hw_matrix.html 用 `| fmt_pct` 直接渲染 → 恒为数值；0.0 表示"尚无该字段数据"，
+            # 是否真的空由 `freshness` / `has_hw` 判断（不靠 0 猜）
+            "avg_util_pct": _as_float(avg_util_from_cards(cards), 0.0),
+            "avg_hbm_pct": (round(sum(c["hbm_used_pct"] for c in cards
+                                      if c.get("hbm_used_pct") is not None)
+                                  / max(1, len([c for c in cards
+                                                if c.get("hbm_used_pct") is not None])), 2)
+                            if any(c.get("hbm_used_pct") is not None for c in cards) else 0.0),
+            "has_hw": True,
         }
     return {"nodes": out}
 
@@ -1675,7 +1891,7 @@ def get_run_incremental(run_id: str, *, since_seq: int = 0, max_points: int = 20
             out["assets"] = [_asset_out(r) for r in rows]
 
         if "hw" in include:
-            out["hw_latest"] = get_run_hw_latest(run_id)
+            out["hw_latest"] = get_run_hw_latest(run_id, cur=cur)
 
         if "counters" in include:
             run = cur.execute(
@@ -1689,12 +1905,26 @@ def get_run_incremental(run_id: str, *, since_seq: int = 0, max_points: int = 20
                     "status": run_status(run),
                     "last_step": run["last_step"],
                     "total_steps": run["total_steps"],
-                    "counters": run["counters"] or {},
+                    # 形状稳定：与 Q1/Q2 同一份归一逻辑
+                    "counters": normalize_run_counters(run["counters"]),
                     "last_heartbeat_unix_ms": _ms(run["last_heartbeat_ms"]),
                     "finished_at_unix_ms": _ms(run["finished_at_ms"]),
                 }
             out["server_ts_unix_ms"] = R.now_ms()
     return out
+
+
+def _completeness_int(row: dict, keys: tuple[str, ...], fallback=None) -> int:
+    """从 `completeness`（或 manifest）里取一个计数字段，**恒返回 int**（模板用 fmt_int）。"""
+    completeness = row.get("completeness") or {}
+    for key in keys:
+        if isinstance(completeness, dict) and completeness.get(key) is not None:
+            return _as_int(completeness.get(key))
+    manifest = row.get("manifest") or {}
+    for key in keys:
+        if isinstance(manifest, dict) and manifest.get(key) is not None:
+            return _as_int(manifest.get(key))
+    return _as_int(fallback)
 
 
 def _asset_out(row: dict) -> dict:
@@ -1704,20 +1934,29 @@ def _asset_out(row: dict) -> dict:
         "node_id": row.get("node_id"),
         "kind": row["kind"],
         "name": row["name"],
-        "step": row.get("step"),
         "path": row["path"],
         "location": row.get("location") or {},
-        "size_bytes": row.get("size_bytes"),
-        "unique_bytes": row.get("unique_bytes"),
-        "dedup_ratio": row.get("dedup_ratio"),
-        "file_count": row.get("file_count"),
-        "largest_file_bytes": row.get("largest_file_bytes"),
+        # 模板 `| fmt_bytes` / `| fmt_int` 直接消费 → 恒为数值（0 = 未上报/未知）
+        "size_bytes": _as_int(row.get("size_bytes")),
+        "unique_bytes": _as_int(row.get("unique_bytes")),
+        "dedup_ratio": _as_float(row.get("dedup_ratio")),
+        "file_count": _as_int(row.get("file_count")),
+        "largest_file_bytes": _as_int(row.get("largest_file_bytes")),
         "manifest_sha256": row.get("manifest_sha256"),
         "manifest_ref": row.get("manifest_ref"),
         "manifest": row.get("manifest"),
         # F13（v1.1）：节点侧 agent 计算的"是否写完"判据，服务端只存储与展示
         "completeness": row.get("completeness"),
         "incomplete": bool((row.get("completeness") or {}).get("complete") is False),
+        # 展平给模板用（asset_table.html 直接取，不能是 Undefined/None）
+        "step": _as_int(row.get("step")),
+        "shard_count": _completeness_int(row, ("shards_present", "shard_count", "files_present"),
+                                         fallback=row.get("file_count")),
+        "shard_expected": _completeness_int(row, ("shards_expected", "shard_total",
+                                                  "expected_shards")),
+        "checkpointed_iteration": _completeness_int(
+            row, ("latest_iteration", "latest_checkpointed_iteration", "iteration", "step")),
+        "complete": (row.get("completeness") or {}).get("complete"),
         "format": row.get("format"),
         "keep": row.get("keep", False),
         "archive": row.get("archive") or {"state": "none"},
@@ -1885,27 +2124,27 @@ def list_datasets(*, role: str | None = None, q: str | None = None, tag: str | N
         params["ck"] = payload["k"]
         params["cid"] = payload["id"]
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-    with pool.connect() as conn, conn.cursor() as cur:
+    with _use(None) as cur:
         rows = cur.execute(
             f"""SELECT * FROM datasets {where_sql}
                 ORDER BY created_at_ms DESC, dataset_id DESC LIMIT %(limit)s""",
             params,
         ).fetchall()
-    has_more = len(rows) > limit
-    rows = rows[:limit]
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        items = []
+        for row in rows:
+            item = _dataset_out(row)
+            item["run_refs"] = _dataset_run_refs(row["dataset_id"], cur=cur)
+            items.append(item)
     next_cursor = None
     if has_more and rows:
         next_cursor = encode_cursor({"k": int(rows[-1]["created_at_ms"]), "id": rows[-1]["dataset_id"]})
-    items = []
-    for row in rows:
-        item = _dataset_out(row)
-        item["run_refs"] = _dataset_run_refs(row["dataset_id"])
-        items.append(item)
     return {"datasets": items, "next_cursor": next_cursor}
 
 
-def _dataset_run_refs(dataset_id: str) -> list[dict]:
-    with pool.connect() as conn, conn.cursor() as cur:
+def _dataset_run_refs(dataset_id: str, *, cur=None) -> list[dict]:
+    with _use(cur) as cur:
         rows = cur.execute(
             """SELECT r.run_id, r.run_name, r.project FROM datasets d
                JOIN runs r ON r.run_id = d.run_id WHERE d.dataset_id = %s""",
@@ -1916,12 +2155,12 @@ def _dataset_run_refs(dataset_id: str) -> list[dict]:
 
 
 def get_dataset(dataset_id: str) -> dict | None:
-    with pool.connect() as conn, conn.cursor() as cur:
+    with _use(None) as cur:
         row = cur.execute("SELECT * FROM datasets WHERE dataset_id = %s", (dataset_id,)).fetchone()
-    if not row:
-        return None
-    item = _dataset_out(row)
-    item["run_refs"] = _dataset_run_refs(dataset_id)
+        if not row:
+            return None
+        item = _dataset_out(row)
+        item["run_refs"] = _dataset_run_refs(dataset_id, cur=cur)
     return item
 
 
@@ -1999,14 +2238,17 @@ def _job_out(row: dict) -> dict:
         "delete_source": row.get("delete_source", False),
         "verify_mode": row.get("verify_mode"),
         "bwlimit_kbps": row.get("bwlimit_kbps"),
-        "bytes_total": row.get("bytes_total"),
-        "bytes_done": row.get("bytes_done"),
-        "unique_bytes": row.get("unique_bytes"),
-        "files_total": row.get("files_total"),
-        "files_done": row.get("files_done"),
-        "rate_bps": row.get("rate_bps"),
-        "eta_s": row.get("eta_s"),
-        "dedup_ratio": row.get("dedup_ratio"),
+        # archive_job_row.html 全部用 `| fmt_*` 直接渲染 → 恒为数值（0 = 未开始/未知）
+        "bytes_total": _as_int(row.get("bytes_total")),
+        "bytes_done": _as_int(row.get("bytes_done")),
+        "unique_bytes": _as_int(row.get("unique_bytes")),
+        "files_total": _as_int(row.get("files_total")),
+        "files_done": _as_int(row.get("files_done")),
+        "rate_bps": _as_int(row.get("rate_bps")),
+        "eta_s": _as_int(row.get("eta_s")),
+        "dedup_ratio": _as_float(row.get("dedup_ratio")),
+        "asset_name": row.get("asset_name") or "",
+        "current_file": row.get("current_file") or "",
         "attempts": row.get("attempts"),
         "precheck": row.get("precheck"),
         "source_manifest": row.get("source_manifest"),
@@ -2019,14 +2261,14 @@ def _job_out(row: dict) -> dict:
         "created_at_unix_ms": _ms(row.get("created_at_ms")),
         "started_at_unix_ms": _ms(row.get("started_at_ms")),
         "finished_at_unix_ms": _ms(row.get("finished_at_ms")),
-        "progress_pct": (
-            round(100.0 * (row.get("bytes_done") or 0) / row["bytes_total"], 2)
-            if row.get("bytes_total") else None
-        ),
+        "pct": (round(100.0 * _as_int(row.get("bytes_done")) / _as_int(row["bytes_total"]), 2)
+                if _as_int(row.get("bytes_total")) else 0.0),
+        "progress_pct": (round(100.0 * _as_int(row.get("bytes_done")) / _as_int(row["bytes_total"]), 2)
+                         if _as_int(row.get("bytes_total")) else 0.0),
     }
 
 
-def archive_usage() -> dict:
+def archive_usage(*, cur=None) -> dict:
     root = settings.archive_root()
     quota = settings.archive_quota_bytes()
     used = 0
@@ -2039,7 +2281,7 @@ def archive_usage() -> dict:
     except OSError:
         pass
     archived = 0
-    with pool.connect() as conn, conn.cursor() as cur:
+    with _use(cur) as cur:
         row = cur.execute(
             """SELECT COALESCE(sum(size_bytes),0) AS n FROM assets
                WHERE COALESCE(archive ->> 'state','none') = 'archived'"""
@@ -2184,19 +2426,25 @@ def list_archive_jobs(*, state: str | None = None, asset_id: str | None = None,
         params["ck"] = payload["k"]
         params["cid"] = payload["id"]
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-    with pool.connect() as conn, conn.cursor() as cur:
+    with _use(None) as cur:
+        job_where = (where_sql.replace("state =", "j.state =")
+                     .replace("asset_id =", "j.asset_id =")
+                     .replace("node_id =", "j.node_id =")
+                     .replace("(created_at_ms,", "(j.created_at_ms,"))
         rows = cur.execute(
-            f"""SELECT * FROM archive_jobs {where_sql}
-                ORDER BY created_at_ms DESC, job_id DESC LIMIT %(limit)s""",
+            f"""SELECT j.*, a.name AS asset_name FROM archive_jobs j
+                LEFT JOIN assets a ON a.asset_id = j.asset_id
+                {job_where}
+                ORDER BY j.created_at_ms DESC, j.job_id DESC LIMIT %(limit)s""",
             params,
         ).fetchall()
-    has_more = len(rows) > limit
-    rows = rows[:limit]
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        usage = archive_usage(cur=cur)
     next_cursor = None
     if has_more and rows:
         next_cursor = encode_cursor({"k": int(rows[-1]["created_at_ms"]), "id": rows[-1]["job_id"]})
-    return {"jobs": [_job_out(r) for r in rows], "next_cursor": next_cursor,
-            "usage": archive_usage()}
+    return {"jobs": [_job_out(r) for r in rows], "next_cursor": next_cursor, "usage": usage}
 
 
 def _lease_archive_job(*, node_id: str | None, lease_owner: str, lease_s: int) -> dict:
@@ -2233,9 +2481,26 @@ def _lease_archive_job(*, node_id: str | None, lease_owner: str, lease_s: int) -
     return {"jobs": [job], "lease": job}
 
 
+def lease_archive_job(*, node_id: str | None, lease_owner: str, lease_s: int = 300) -> dict:
+    """v1.3 `POST /archive/lease`：原子领取 + 断点续航状态。"""
+    leased = _lease_archive_job(node_id=node_id, lease_owner=lease_owner, lease_s=lease_s)
+    jobs = leased.get("jobs") or []
+    if not jobs:
+        return {"job": None, "resume": None, "lease_token": None}
+    job = jobs[0]
+    resume = job_resume_state(job)
+    job = dict(job)
+    job["resume"] = resume
+    return {"job": job, "resume": resume, "lease_token": job.get("lease_token")}
+
+
 def get_archive_job(job_id: str) -> dict | None:
     with pool.connect() as conn, conn.cursor() as cur:
-        row = cur.execute("SELECT * FROM archive_jobs WHERE job_id = %s", (job_id,)).fetchone()
+        row = cur.execute(
+            """SELECT j.*, a.name AS asset_name FROM archive_jobs j
+               LEFT JOIN assets a ON a.asset_id = j.asset_id WHERE j.job_id = %s""",
+            (job_id,),
+        ).fetchone()
     return _job_out(row) if row else None
 
 
@@ -2303,45 +2568,175 @@ def safe_join(root: str, relpath: str) -> str:
     return target
 
 
-def upload_job_chunk(job_id: str, *, relpath: str, offset: int, data: bytes) -> dict:
-    """M6：写分块到 `<target>/.trainlive-tmp/<relpath>.part`（先 part 后 rename 定稿）。"""
+def _part_path(target_dir: str, saved_path: str) -> str:
+    """分块落盘的临时路径（`.trainlive-tmp/<relpath>.part`，与最终路径同分区）。"""
+    return os.path.join(target_dir, ".trainlive-tmp",
+                        os.path.relpath(saved_path, target_dir) + ".part")
+
+
+def job_file_progress(target_dir: str, relpath: str, expected_bytes: int | None) -> dict:
+    """单个文件的上传进度：已定稿 → done；只有 `.part` → 部分进度。"""
+    try:
+        final_path = safe_join(target_dir, relpath)
+    except ValueError:
+        return {"relpath": relpath, "bytes_done": 0, "done": False,
+                "expected_bytes": expected_bytes, "invalid": True}
+    part = _part_path(target_dir, final_path)
+    if os.path.isfile(final_path):
+        size = os.path.getsize(final_path)
+        done = expected_bytes is None or size == int(expected_bytes)
+    elif os.path.isfile(part):
+        size, done = os.path.getsize(part), False
+    else:
+        size, done = 0, False
+    return {"relpath": relpath, "bytes_done": size, "done": done,
+            "expected_bytes": expected_bytes, "invalid": False}
+
+
+def job_resume_state(job: dict, *, max_files: int = 20000) -> dict:
+    """v1.3 `POST /archive/lease` 的 `resume` 段：agent 据此跳过已传完的文件。
+
+    - 优先按 `source_manifest.files[]`（F5 形状：relpath/size/blob_sha256/ino/group）逐项核对；
+    - 清单里没有 `files[]` 时退化为"扫描目标目录已有文件"，只报已定稿的部分。
+    """
+    target_dir = job_target_dir(job)
+    manifest = job.get("source_manifest") or {}
+    declared = manifest.get("files") or []
+    entries: list[dict] = []
+    if declared:
+        for item in declared[:max_files]:
+            if not isinstance(item, dict) or not item.get("relpath"):
+                continue
+            entries.append(job_file_progress(target_dir, item["relpath"], item.get("size")))
+    elif os.path.isdir(target_dir):
+        for root, _dirs, names in os.walk(target_dir):
+            if os.path.basename(root) == ".trainlive-tmp":
+                continue
+            for name in names:
+                full = os.path.join(root, name)
+                entries.append(job_file_progress(target_dir, os.path.relpath(full, target_dir), None))
+                if len(entries) >= max_files:
+                    break
+            if len(entries) >= max_files:
+                break
+    return {
+        "files": entries,
+        "file_count": len(entries),
+        "files_done": sum(1 for e in entries if e["done"]),
+        "bytes_done": sum(int(e["bytes_done"]) for e in entries),
+        "bytes_total": job.get("bytes_total") or manifest.get("total_bytes"),
+        "unique_bytes": job.get("unique_bytes"),
+        "dedup_ratio": job.get("dedup_ratio"),
+    }
+
+
+def probe_job_file(job_id: str, *, relpath: str) -> dict:
+    """v1.3：`probe=1` 的**非破坏性**探针 —— 只读，绝不写/截断任何文件。"""
     job = get_archive_job(job_id)
     if not job:
         return {"error": {"code": "not_found", "message": f"job {job_id} not found"}, "status": 404}
-    if job["state"] in ("canceled",):
+    target_dir = job_target_dir(job)
+    expected = _expected_size_for(job, relpath)
+    progress = job_file_progress(target_dir, relpath, expected)
+    if progress.get("invalid"):
+        return {"error": {"code": "path_not_allowed", "message": "invalid relpath"}, "status": 403}
+    return {"next_offset": progress["bytes_done"], "done": progress["done"],
+            "expected_bytes": expected, "relpath": relpath, "probe": True}
+
+
+def _expected_size_for(job: dict, relpath: str) -> int | None:
+    for item in (job.get("source_manifest") or {}).get("files") or []:
+        if isinstance(item, dict) and item.get("relpath") == relpath:
+            size = item.get("size")
+            return int(size) if size is not None else None
+    return None
+
+
+def link_job_file(job_id: str, *, relpath: str, link_to: str) -> dict:
+    """v1.3-1：`link_to` —— 用 `os.link` 还原同 inode 组的硬链接（**零字节传输**）。
+
+    校验：① 目标路径与源路径都必须落在本作业的目标根内（`realpath` 前缀校验，
+    防 `..` 与符号链接逃逸）；② 源文件必须已在本作业内**定稿**（存在且不是 `.part`）。
+    """
+    job = get_archive_job(job_id)
+    if not job:
+        return {"error": {"code": "not_found", "message": f"job {job_id} not found"}, "status": 404}
+    if job["state"] == "canceled":
         return {"error": {"code": "conflict", "message": "job canceled"}, "status": 409}
+    target_dir = job_target_dir(job)
+    try:
+        src = safe_join(target_dir, link_to)
+        dst = safe_join(target_dir, relpath)
+    except ValueError as exc:
+        return {"error": {"code": "path_not_allowed", "message": str(exc)}, "status": 403}
+    if not os.path.isfile(src):
+        return {"error": {"code": "not_found",
+                          "message": f"link source not finalized in this job: {link_to}"},
+                "status": 404}
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.exists(dst):
+        if os.path.samefile(src, dst):
+            return {"linked": True, "done": True, "relpath": relpath, "link_to": link_to,
+                    "bytes_transferred": 0, "already": True}
+        os.unlink(dst)
+    try:
+        os.link(src, dst)
+    except OSError as exc:
+        return {"error": {"code": "link_failed", "message": str(exc)}, "status": 500}
+    with pool.connect() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE archive_jobs SET files_done = files_done + 1, "
+                    "lease_expires_ms = %s WHERE job_id = %s", (R.now_ms() + 300_000, job_id))
+    return {"linked": True, "done": True, "relpath": relpath, "link_to": link_to,
+            "bytes_transferred": 0, "already": False}
+
+
+def upload_job_chunk(job_id: str, *, relpath: str, offset: int, data: bytes) -> dict:
+    """v1.3-2/3：分块上传（严格偏移语义）。
+
+    - `offset == 0`：允许重新开始（幂等重传，截断重写是**显式**意图）；
+    - `offset > 0`：必须等于 `.part` 当前字节数，否则 `409 offset_mismatch` +
+      `expected_offset`（**禁止静默截断**，否则会得到"只有尾巴"的坏文件）；
+    - 空体不在这里处理（由 `probe=1` 分支接管，绝不落盘）。
+    """
+    job = get_archive_job(job_id)
+    if not job:
+        return {"error": {"code": "not_found", "message": f"job {job_id} not found"}, "status": 404}
+    if job["state"] == "canceled":
+        return {"error": {"code": "conflict", "message": "job canceled"}, "status": 409}
+    if not data:
+        return {"error": {"code": "invalid_schema",
+                          "message": "empty body: use probe=1 for a non-destructive probe",
+                          "detail": {"hint": "probe=1"}}, "status": 400}
     target_dir = job_target_dir(job)
     try:
         final_path = safe_join(target_dir, relpath)
     except ValueError as exc:
         return {"error": {"code": "path_not_allowed", "message": str(exc)}, "status": 403}
-    tmp_dir = os.path.join(target_dir, ".trainlive-tmp")
-    part_path = os.path.join(tmp_dir, os.path.relpath(final_path, target_dir) + ".part")
+    part_path = _part_path(target_dir, final_path)
     os.makedirs(os.path.dirname(part_path), exist_ok=True)
     offset = int(offset or 0)
     current = os.path.getsize(part_path) if os.path.exists(part_path) else 0
-    mode = "r+b" if (offset > 0 and os.path.exists(part_path) and current == offset) else "wb"
-    if offset > 0 and mode == "wb":
-        # 断点不连续 → 从 0 重来（文件级续传，块级不保证）
-        offset = 0
-    if mode == "r+b":
-        with open(part_path, "r+b") as fh:
-            fh.seek(offset)
-            fh.write(data)
+    if offset not in (0, current):
+        return {"error": {"code": "offset_mismatch",
+                          "message": f"offset {offset} != received {current}",
+                          "detail": {"expected_offset": current}}, "status": 409}
+    if offset == 0:
+        with open(part_path, "wb") as handle:
+            handle.write(data)
     else:
-        with open(part_path, "wb") as fh:
-            fh.write(data)
+        with open(part_path, "r+b") as handle:
+            handle.seek(offset)
+            handle.write(data)
     written = os.path.getsize(part_path)
-    if job.get("files_total") is not None or True:
-        with pool.connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                """UPDATE archive_jobs SET
-                       bytes_done = GREATEST(bytes_done, %s),
-                       state = CASE WHEN state IN ('queued','leased') THEN 'running' ELSE state END,
-                       lease_expires_ms = %s
-                   WHERE job_id = %s""",
-                (written, R.now_ms() + 300_000, job_id),
-            )
+    with pool.connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            """UPDATE archive_jobs SET
+                   bytes_done = GREATEST(bytes_done, %s),
+                   state = CASE WHEN state IN ('queued','leased') THEN 'running' ELSE state END,
+                   lease_expires_ms = %s
+               WHERE job_id = %s""",
+            (written, R.now_ms() + 300_000, job_id),
+        )
     return {"received": len(data), "next_offset": written, "relpath": relpath}
 
 
@@ -2355,9 +2750,13 @@ def finalize_job_file(job_id: str, *, relpath: str, size_bytes: int | None = Non
         final_path = safe_join(target_dir, relpath)
     except ValueError as exc:
         return {"error": {"code": "path_not_allowed", "message": str(exc)}, "status": 403}
-    part_path = os.path.join(target_dir, ".trainlive-tmp",
-                             os.path.relpath(final_path, target_dir) + ".part")
+    part_path = _part_path(target_dir, final_path)
     if not os.path.exists(part_path):
+        # 幂等：agent 重试时文件可能已经定稿（.part 已 rename 走）
+        if os.path.isfile(final_path):
+            size = os.path.getsize(final_path)
+            if size_bytes is None or size == int(size_bytes):
+                return {"ok": True, "already": True, "path": final_path, "size_bytes": size}
         return {"error": {"code": "not_found", "message": "part file missing"}, "status": 404}
     if size_bytes is not None and os.path.getsize(part_path) != int(size_bytes):
         return {"error": {"code": "invalid_schema",
@@ -2499,25 +2898,37 @@ def retention_policy() -> dict:
     }
 
 
-def run_retention(*, days: int | None = None) -> dict:
-    """O6：清理超过保留期的原始采样（分钟聚合已在写入时生成，永久保留）。"""
+def run_retention(*, days: int | None = None, max_backfill_buckets: int = 5000) -> dict:
+    """O6：清理超过保留期的原始采样。
+
+    两条**安全性质**（由 tests/load 的保留演练发现并固化）：
+
+    1. **先补聚合再删原始**：分钟聚合是永久层，删除前必须保证对应 bucket 已有 rollup，
+       否则历史数据会永久丢失（补齐工作按 `max_backfill_buckets` 限量，避免一次清理卡死）。
+    2. **只删"已有 rollup 的桶"**：`DELETE ... WHERE EXISTS (rollup)`，
+       补聚合预算用完时，剩下的旧样本**留到下一次清理**，绝不先删后补。
+
+    返回 `deferred_buckets`（仍未补上聚合的旧样本数）—— >0 说明需要再跑一次，不是错误。
+    """
     days = int(days if days is not None else settings.hw_retention_days())
     cutoff = R.now_ms() - days * 86400_000
+    backfilled = 0
     deleted = 0
     with pool.connect() as conn, conn.cursor() as cur:
-        # 保险：为所有即将删除的区间补齐 1m 聚合（幂等：仅补不存在的桶）
         rows = cur.execute(
-            """SELECT DISTINCT run_id, node_id, (ts_ms/60000)*60000 AS bucket
-               FROM hw_samples WHERE ts_ms < %s
-               AND NOT EXISTS (SELECT 1 FROM hw_rollup_1m r
-                               WHERE r.run_id = hw_samples.run_id AND r.node_id = hw_samples.node_id
-                                 AND r.bucket_start_ms = (hw_samples.ts_ms/60000)*60000)""",
-            (cutoff,),
+            """SELECT DISTINCT h.run_id, h.node_id, (h.ts_ms / 60000) * 60000 AS bucket
+               FROM hw_samples h
+               WHERE h.ts_ms < %s
+                 AND NOT EXISTS (SELECT 1 FROM hw_rollup_1m r
+                                 WHERE r.run_id = h.run_id AND r.node_id = h.node_id
+                                   AND r.bucket_start_ms = (h.ts_ms / 60000) * 60000)
+               LIMIT %s""",
+            (cutoff, max(0, int(max_backfill_buckets))),
         ).fetchall()
         for row in rows:
             samples = cur.execute(
                 """SELECT cards, host, ts_ms FROM hw_samples
-                   WHERE run_id=%s AND node_id=%s AND ts_ms >= %s AND ts_ms < %s
+                   WHERE run_id = %s AND node_id = %s AND ts_ms >= %s AND ts_ms < %s
                    ORDER BY ts_ms""",
                 (row["run_id"], row["node_id"], row["bucket"], row["bucket"] + 60000),
             ).fetchall()
@@ -2525,13 +2936,26 @@ def run_retention(*, days: int | None = None) -> dict:
                 _rollup_merge(cur, run_id=row["run_id"], node_id=row["node_id"],
                               ts_ms=int(sample["ts_ms"]), cards=sample["cards"],
                               host=sample["host"] or {})
+        backfilled = len(rows)
+
         while True:
             result = cur.execute(
-                """DELETE FROM hw_samples WHERE ctid IN (
-                       SELECT ctid FROM hw_samples WHERE ts_ms < %s LIMIT 100000)""",
+                """DELETE FROM hw_samples h WHERE h.ctid IN (
+                       SELECT h2.ctid FROM hw_samples h2
+                       WHERE h2.ts_ms < %s
+                         AND EXISTS (SELECT 1 FROM hw_rollup_1m r
+                                     WHERE r.run_id = h2.run_id AND r.node_id = h2.node_id
+                                       AND r.bucket_start_ms = (h2.ts_ms / 60000) * 60000)
+                       LIMIT 100000)""",
                 (cutoff,),
             )
             deleted += result.rowcount or 0
             if not result.rowcount:
                 break
-    return {"deleted_hw_samples": deleted, "cutoff_unix_ms": cutoff, "retention_days": days}
+
+        remaining = cur.execute(
+            "SELECT count(*) AS n FROM hw_samples WHERE ts_ms < %s", (cutoff,)
+        ).fetchone()["n"]
+    return {"deleted_hw_samples": deleted, "backfilled_buckets": backfilled,
+            "deferred_buckets": int(remaining), "cutoff_unix_ms": cutoff,
+            "retention_days": days}

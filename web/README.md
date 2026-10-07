@@ -90,22 +90,63 @@ run 详情 事件/产物 10 s  HTMX 片段（仅在增量里真的出现新事�
 
 ```bash
 # 单元/页面测试（不需要数据库、不需要 server-core：假 store 注入）
-pytest trainlive/tests/web -q            # 84 passed
-# 其中 9 个用例专门吃 server-core 的**真实返回形状**（tests/web/test_server_core_shapes.py）
+pytest trainlive/tests/web -q            # 203 passed
+# 其中 100 项是「字段稀疏 / 模板健壮性」（tests/web/test_sparse_fields.py）
+# 其中 22 个用例吃 server-core 的**真实/稳定返回形状**（tests/web/test_server_core_shapes.py）
+#     6 个用例验证 auth_basic 下的实时轮询（tests/web/test_basic_auth.py）
 
 # 本地预览（假数据跑真页面，含增量回退路径）
 python3 trainlive/tests/web/devserver.py --port 18080 --cards 8
 python3 trainlive/tests/web/devserver.py --port 18080 --cards 4          # QWEN6 4 卡
 python3 trainlive/tests/web/devserver.py --port 18080 --val-interval 500 # 验证已启用但无点
 python3 trainlive/tests/web/devserver.py --port 18080 --with-val        # 带 val/loss
+python3 trainlive/tests/web/devserver.py --port 18090 --basic-auth viewer:pw  # 带 Basic 认证
 ```
 
 测试覆盖：7 页面 + 6 片段渲染、空态/取数失败降级、变长卡数（4/8/混合 12）、null 显示、
 val 四态、缺口、XSS（run 名/路径/事件/数据集/配置/YAML 内容/作业日志）、store 契约白名单、
-静态资源与路径穿越、一键存档回退路径、前端 JS 的增量语义（Node），以及
+静态资源与路径穿越、一键存档回退路径、前端 JS 的增量语义（Node），
 **server-core 真实返回形状**（`last_loss` / `counters.expected_missing` / `archive_usage()` /
-`get_stats` 累计量 / `nodes[*].doc` 快照 / `metrics:[{stream,series}]` 增量 / JSONB dict 形式的 tags）。
+`get_stats` 累计量 / `nodes[*].doc` 快照 / `metrics:[{stream,series}]` 增量 / JSONB dict tags /
+`completeness` / `latest_util_pct`），以及 **auth_basic 下的轮询不反复弹框**。
 原始输出见 [`tests/web/EVIDENCE.md`](../tests/web/EVIDENCE.md)。
+
+## 5.0 健壮性：字段缺失绝不打 500（真机事故后加固）
+
+**事故**：首次冒烟的最小 run（`counters` 只有 `{batches_total, records_applied}`）让 `/runs` 整页 500 ——
+`partials/run_row.html` 里 `run.counters.parse_miss_total | fmt_int` 拿到 Jinja `Undefined`，
+而 `float(Undefined)` 抛的是 `UndefinedError`（不是 TypeError），过滤器把它抛穿了。
+
+**现在的三层防线**（改模板前请先读这一节）：
+
+| 层 | 规则 |
+|---|---|
+| 过滤器 | `num/as_int/fmt_*/dash/mid_path/short_hash` 对 `None`、缺失键、非数字、空容器、任意对象**永不抛异常**，输出 `—` |
+| 视图模型 | 模板要用的键必须在 `norm_*` 里**显式给出**（缺失 ⇒ `None`）；`norm_counters()` 补齐 8 个健康计数键；`norm_health()` 在没有任何健康计数键时返回「未知 / 无采集计数」，不谎报「采集正常」 |
+| 模板 | 对**原始透传 dict**（`counters` / `health` / `*.raw`）先做类型收敛再取值：`{% set h = run.health if run.health is mapping else {} %}`、`x.get('key')`；`health` 这类可选结构整块降级为「未知」 |
+| 引擎兜底 | Jinja 环境用 `DisplayUndefined`：链式属性访问 / 迭代 / 长度 / 调用都不抛、渲染为 `—`；`tojson` 对缺失键输出 `null` |
+
+**取舍**：宽容 Undefined 会掩盖拼写错误，所以另有两道防线：
+
+1. `test_every_filter_consumed_field_is_present_in_view_model` —— 视图模型必须给全模板用到的键；
+2. 页面测试断言真实内容 —— 键名写错就取不到值，断言会失败。
+
+**新写模板时**：`pytest tests/web/test_sparse_fields.py` 必须全绿 ——
+它会用**空上下文**渲染全部 19 个模板、用最稀疏的 run 渲染 7 页面 + 9 片段，
+并跑 14 种字段缺失变体与 9 种 store 垃圾值。
+全文风险点扫描清单见 [`tests/web/EVIDENCE.md`](../tests/web/EVIDENCE.md) §9。
+
+## 5.1 `auth_basic`（F12）下的实时刷新
+
+整站由 nginx `auth_basic` 保护，因此必须确认 2 s 轮询不会反复弹登录框。结论：**只有第一次 401 挑战**。
+
+* 凭据被浏览器缓存后，**同源**请求会自动带 `Authorization` —— htmx 的 XHR、`live.js` 的
+  `fetch(..., {credentials: 'same-origin'})`、`/static/*` 资源都属同源；
+* 轮询失败（含 401）只会触发指数退避 + 页面顶部「实时连接不稳定」标记，**不会整页跳转**，所以不会出现弹框循环；
+* 轮询/页面响应 `Cache-Control: no-store`；静态资源用 **`private, max-age=…`**（不是 `public`），
+  避免共享缓存/中间代理存下"只有授权用户才能看"的内容；
+* 实测（`tests/web/test_basic_auth.py` + `devserver --basic-auth`）：1 次 401 挑战之后
+  17 个轮询目标全部 200，服务端挑战计数**保持 1 不增长**。
 
 ## 6. 与其它模块的接口（需要在别处做一次的事）
 
@@ -120,12 +161,13 @@ val 四态、缺口、XSS（run 名/路径/事件/数据集/配置/YAML 内容/�
    都要反代到 `trainlive-api:8000`（静态资源不是 nginx 直接服务，而是由应用服务，
    这样路径穿越校验、缓存头、内容类型都在一处）。
 4. **列表页所需字段**（Q1 每行）：`run_id / run_name / project / status / started_at_unix_ms /
-   last_step / total_steps / nodes[].world_size / last_loss / best_val_loss / counters（含
-   `counters.expected_missing`）/ asset_summary{count,total_bytes,archive_state}`。
-   `server-core` 当前已提供 `last_loss`、`best_val_loss`、`counters.expected_missing`（已验证可渲染）；
-   **仍缺** `latest_util_pct`（列表页"卡利用率"列现在显示 `—`，值本身在 run 详情页有）——
-   建议在 `_run_brief` 里追加该字段（追加即可，不破坏契约）。
-   取数带多路径回退（见 `pages.norm_run`），缺字段时显示 `—`，不会崩。
+   last_step / total_steps / nodes[].world_size / last_loss / best_val_loss /
+   latest_util_pct / counters（含 `counters.expected_missing`）/
+   asset_summary{count,total_bytes,archive_state}`。
+   `server-core` 已提供 `last_loss`、`best_val_loss`、`latest_util_pct`、`health`、
+   归一后的 `counters`（恒含 6 键、`dropped_total`）；页面对 `latest_util_pct` 为 `null`
+   （无 hw）显示 `—`，绝不显示 0%。取数带多路径回退（见 `pages.norm_run`），
+   缺字段时显示 `—`，不会崩。回归用例见 `test_list_card_utilization_*`、`test_stable_*`。
 5. **容量水位来源**：优先 `store.archive_usage()`（server-core 的追加函数，契约 §3 允许追加），
    其次是 `list_archive_jobs()["usage"]` 与 `get_stats()` 里的容量子键。
    `pages.APPENDED_STORE_FUNCTIONS` 记录了允许调用的追加函数集合（测试守着边界）。

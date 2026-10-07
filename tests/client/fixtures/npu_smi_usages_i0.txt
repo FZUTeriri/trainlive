@@ -1,0 +1,11 @@
+# 真实 `npu-smi info -t usages -i 0` 输出
+#
+# 来源：`docs/recon/cp0-recon.md` §3.2 原文（NPU0 空闲时，15 个字段）。
+# 注意：`Aicore Usage Rate(%)` 是本机**真实**算力利用率来源；
+#       `npu-smi info` 表格里的 AICore 列恒为 0，不能当利用率。
+DDR Capacity(MB):0   DDR Usage Rate(%):0   DDR Hugepages Total(page):0   DDR Hugepages Usage Rate(%):0
+HBM Capacity(MB):32768          HBM Usage Rate(%):8
+Aicore Usage Rate(%):0          Aivector Usage Rate(%):0     Aicpu Usage Rate(%):0
+Ctrlcpu Usage Rate(%):15        DDR Bandwidth Usage Rate(%):0
+HBM Bandwidth Usage Rate(%):0   NPU Utilization(%):0         Aicube Usage Rate(%):0
+Chip ID:0

@@ -109,7 +109,10 @@ def pool_min() -> int:
 
 
 def pool_max() -> int:
-    return _int("TRAINLIVE_POOL_MAX", 8)
+    # 16 而不是 8：负载演练实测——池上限 8 时 10 并发 Q9 会把池占满并等到 10 s 超时
+    # （p50 10,028 ms → 修复嵌套取连接后 11 ms）；16 给一倍余量，4 worker×16=64 < PG 默认 100。
+    # 依据见 tests/load/RESULTS.md §5「缺陷 1」。
+    return _int("TRAINLIVE_POOL_MAX", 16)
 
 
 def auto_migrate() -> bool:
@@ -123,3 +126,13 @@ def migrate_dir() -> Path:
 def hint_hw_interval_s() -> int:
     """F3：快层默认 15 s（客户端可用 hint 覆盖）。"""
     return _int("TRAINLIVE_HINT_HW_INTERVAL_S", 15)
+
+
+def slow_request_ms() -> int:
+    """超过该耗时的请求写 WARN 日志（等价于 nginx 的 `rt=`），便于定位"哪个端点慢"。"""
+    return _int("TRAINLIVE_SLOW_REQUEST_MS", 1000)
+
+
+def slow_db_wait_ms() -> int:
+    """从连接池取连接等待超过该值就告警（区分"池被占满"与"SQL 本身慢"）。"""
+    return _int("TRAINLIVE_SLOW_DB_WAIT_MS", 200)

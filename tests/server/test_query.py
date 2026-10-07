@@ -257,3 +257,126 @@ def test_projects_and_stats_after_empty_db(client):
     assert client.get("/api/v1/stats?window=1h").status_code == 200
     assert client.get("/api/v1/datasets").json()["datasets"] is not None
     assert client.get("/api/v1/archive/jobs").json()["jobs"] is not None
+
+
+def test_q6_q9_q13_expose_per_field_freshness(client):
+    """F3 v1.1 落地：三个"最新值"端点都必须给**字段级**时间，不能只给统一采样时间戳。
+
+    场景：T1（5 s，功耗/温度/HBM）与 T2（12 s，利用率）交错上报，
+    因此同一张卡上 `util_pct` 比 `power_watts` 新。
+    """
+    node_id, token = new_node(client, prefix="fr")
+    run = register_run(client, token, node_id=node_id)
+    t_fast = R.now_ms() - 45_000      # T1 更早
+    t_slow = R.now_ms()               # T2 更近
+
+    fast = hw_record(1, 1, node_id=node_id, card_count=2, ts_ms=t_fast)
+    for card in fast["cards"]:        # T1 通道：没有利用率
+        card["util_pct"] = None
+        card["aicore_pct"] = None
+    slow = hw_record(2, 2, node_id=node_id, card_count=2, ts_ms=t_slow)
+    for card in slow["cards"]:        # T2 通道：没有功耗
+        card["power_watts"] = None
+    send_batch(client, token, run["run_id"], envelope("hw", [fast], node_id=node_id))
+    send_batch(client, token, run["run_id"], envelope("hw", [slow], node_id=node_id))
+
+    # Q6
+    latest = client.get(f"/api/v1/runs/{run['run_id']}/hw/latest").json()["nodes"][node_id]
+    assert set(latest["field_age_s"]["0"]) >= {"util_pct", "power_watts"}
+    assert latest["field_age_s"]["0"]["power_watts"] > latest["field_age_s"]["0"]["util_pct"]
+    fresh = latest["freshness"]
+    assert fresh["util_pct"]["ts_unix_ms"] == t_slow
+    assert fresh["power_watts"]["ts_unix_ms"] == t_fast
+    assert fresh["power_watts"]["age_s"] - fresh["util_pct"]["age_s"] >= 40
+    assert fresh["util_pct"]["cards"] == 2
+
+    # Q9 的 hw_latest 是同一个结构（UI 每 2 s 轮询就走这条路）
+    inc = client.get(f"/api/v1/runs/{run['run_id']}/incremental?since_seq=0").json()
+    assert inc["hw_latest"]["nodes"][node_id]["freshness"]["power_watts"]["ts_unix_ms"] == t_fast
+
+    # Q13 硬件页矩阵
+    nodes_latest = client.get("/api/v1/nodes/hw/latest").json()["nodes"][node_id]
+    assert nodes_latest["freshness"]["util_pct"]["ts_unix_ms"] == t_slow
+    assert "util_pct" in nodes_latest["field_age_s"]["1"]
+
+    # Q5 原始曲线的点时间也按字段各自 ts（不是统一采样 ts）
+    hw = client.get(f"/api/v1/runs/{run['run_id']}/hw?metrics=util_pct,power_watts").json()
+    points = {(s["card"], s["metric"]): s["points"] for s in hw["nodes"][node_id]["series"]}
+    assert points[(0, "util_pct")][-1][0] == t_slow
+    assert points[(0, "power_watts")][-1][0] == t_fast
+
+
+def test_no_nested_db_connection_across_endpoints(client, caplog):
+    """回归守卫：一个请求只允许取**一条** DB 连接。
+
+    嵌套取连接（外层持有 + 内层再借）在并发下会锁死连接池 —— 曾导致 Q9 在 10 并发时
+    p50 = 10 s、10 次 PoolTimeout（负载演练发现）。这里对主要读端点逐个断言无 WARN。
+    """
+    import logging
+
+    node_id, token, run = _seed_run(client, steps=30, cards=4, with_val=True)
+    from conftest import asset_record
+    send_batch(client, token, run["run_id"],
+               envelope("asset", [asset_record(node_id=node_id, path="/save_path/iter_1", step=1)],
+                        node_id=node_id))
+    dataset = {
+        "type": "dataset.register", "record_id": str(uuid.uuid4()), "seq": 900,
+        "ts": R.iso_from_ms(R.now_ms()), "ts_unix_ms": R.now_ms(), "mono_ns": 900000,
+        "stream": "dataset", "dataset_id": str(uuid.uuid4()), "name": "nest-ds",
+        "role": "train", "format": "json", "path": "/data/nest.json",
+        "location": {"node_id": node_id, "storage": "local"}, "sha256": "a" * 64,
+        "previewable": True,
+    }
+    client.post("/api/v1/datasets", json=dataset, headers=auth(token))
+
+    paths = [
+        "/api/v1/runs?limit=5",
+        f"/api/v1/runs/{run['run_id']}",
+        f"/api/v1/runs/{run['run_id']}/metrics?metrics=train/loss",
+        f"/api/v1/runs/{run['run_id']}/events",
+        f"/api/v1/runs/{run['run_id']}/hw?metrics=util_pct",
+        f"/api/v1/runs/{run['run_id']}/hw/latest",
+        f"/api/v1/runs/{run['run_id']}/system",
+        f"/api/v1/runs/{run['run_id']}/incremental?since_seq=0",
+        f"/api/v1/runs/{run['run_id']}/assets",
+        f"/api/v1/runs/{run['run_id']}/config",
+        "/api/v1/nodes",
+        "/api/v1/nodes/hw/latest",
+        "/api/v1/projects",
+        "/api/v1/stats",
+        "/api/v1/datasets",
+        "/api/v1/assets",
+        "/api/v1/models",
+        "/api/v1/archive/jobs",
+        "/api/v1/archive/usage",
+    ]
+    with caplog.at_level(logging.WARNING, logger="trainlive.db"):
+        for path in paths:
+            assert client.get(path).status_code == 200, path
+    nested = [r.message for r in caplog.records if "nested db connection" in str(r.message)]
+    assert not nested, f"存在嵌套取连接（并发下会锁死连接池）: {nested}"
+
+
+def test_q1_latest_util_pct_value_and_null(client):
+    """追加字段 `latest_util_pct`：有硬件数据取平均，无硬件数据为 null（不是 0）。"""
+    node_id, token = new_node(client, prefix="util")
+    plain = register_run(client, token, node_id=node_id)
+    # 没有任何 hw 采样 → null
+    rows = client.get(f"/api/v1/runs?project={plain['project']}").json()["runs"]
+    assert rows[0]["latest_util_pct"] is None
+    assert "latest_util_pct" in client.get(f"/api/v1/runs/{plain['run_id']}").json()
+
+    # 有 hw 采样 → 等于该次采样 util_pct 的均值（与 Q13 同口径）
+    with_hw = register_run(client, token, node_id=node_id)
+    rec = hw_record(1, 1, node_id=node_id, card_count=4, util=90.0)
+    values = [c["util_pct"] for c in rec["cards"]]
+    send_batch(client, token, with_hw["run_id"], envelope("hw", [rec], node_id=node_id))
+
+    row = next(r for r in client.get(f"/api/v1/runs?project={with_hw['project']}").json()["runs"]
+               if r["run_id"] == with_hw["run_id"])
+    expected = round(sum(values) / len(values), 2)
+    assert row["latest_util_pct"] == expected
+    q13 = client.get("/api/v1/nodes/hw/latest").json()["nodes"][node_id]
+    assert q13["avg_util_pct"] == expected, "Q1 与 Q13 必须同口径"
+    detail = client.get(f"/api/v1/runs/{with_hw['run_id']}").json()
+    assert detail["latest_util_pct"] == expected

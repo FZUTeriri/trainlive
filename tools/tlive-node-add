@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""tlive-node-add —— 建节点并写入一次性 token（O3）。
+
+    tools/tlive-node-add --node cp0 --admin-token-file /root/.trainlive_admin \
+        --token-out /root/.trainlive_token
+
+服务端只存 ``token_sha256``，明文 token **只在本次响应里出现一次**。
+本工具把它按 0600 写进 ``--token-out``（默认 ``~/.trainlive_token``），
+既不打印到 stdout，也不进 shell history。
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import socket
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _tlive import (EXIT_FAIL, EXIT_OK, add_common_args, emit, fail, make_client,  # noqa: E402
+                    run)
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="tlive-node-add", description="创建节点并写一次性 token（O3）")
+    add_common_args(p)
+    p.add_argument("--node", required=True, help="节点 id（F1：显式指定，如 cp0 / npu1 / qwen6）")
+    p.add_argument("--hostname", default=socket.gethostname())
+    p.add_argument("--tags", default="", help="逗号分隔，如 env=prod,room=A")
+    p.add_argument("--token-out", default=os.path.expanduser("~/.trainlive_token"),
+                   help="一次性 token 写入路径（0600，默认 ~/.trainlive_token）")
+    p.add_argument("--force", action="store_true", help="已存在时覆盖")
+    args = p.parse_args(argv)
+
+    if os.path.exists(args.token_out) and not args.force:
+        return fail("token 文件已存在：%s（加 --force 覆盖，或用 tlive-node-add ... --rotate）"
+                    % args.token_out, code=EXIT_FAIL)
+
+    tags = {}
+    for item in filter(None, (t.strip() for t in args.tags.split(","))):
+        k, _, v = item.partition("=")
+        tags[k.strip()] = v.strip()
+
+    client = make_client(args, token=False)
+
+    def _do() -> int:
+        resp = client.request("POST", "/api/v1/nodes",
+                              json_body={"node_id": args.node, "hostname": args.hostname,
+                                         "tags": tags})
+        obj = resp.json() or {}
+        token = obj.get("token")
+        if not token:
+            return fail("服务端未返回一次性 token", detail=obj)
+        directory = os.path.dirname(os.path.abspath(args.token_out)) or "."
+        os.makedirs(directory, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        fd = os.open(args.token_out, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(token + "\n")
+        os.chmod(args.token_out, 0o600)
+        emit(args, {"node_id": obj.get("node_id", args.node), "token_out": args.token_out,
+                    "status": resp.status},
+             text="节点 %s 已创建；token 已写入 %s（0600，内容不显示）"
+                  % (obj.get("node_id", args.node), args.token_out))
+        return EXIT_OK
+
+    return run(_do)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

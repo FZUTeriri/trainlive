@@ -1,7 +1,8 @@
 {# 顶栏：采集健康角标（docs/02 §5.6：绿=无缺口 / 黄=<1% / 红=≥1% 或 http_fail 持续 >5min） #}
-{% set health = shell.health if shell else none %}
+{% set health = (shell.health if shell else none) %}
+{% set health = health if health is mapping else none %}
 {% if health %}
-  <details class="health hl-{{ health.level }}">
+  <details class="health hl-{{ health.level | default('unknown', true) }}">
     <summary title="点击展开计数器明细">
       <span class="dot"></span>
       <span class="health-label">采集健康 · {{ health.label }}</span>

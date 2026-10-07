@@ -1,3 +1,6 @@
-# generated at deploy time by scripts/initialize-deployment.sh — never commit
+# 部署时生成，绝不入库
 certs/
+secrets/
 *.csr
+wheelhouse/*.whl
+trainlive-dist.tar.gz

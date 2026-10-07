@@ -454,3 +454,48 @@ def test_dataset_register_idempotent(client):
 
     listed = client.get("/api/v1/datasets?role=train").json()["datasets"]
     assert listed and listed[0]["schema"]["fields"][0]["name"] == "messages"
+
+
+def test_every_record_type_requires_record_base_fields():
+    """`_record_base` 必须覆盖**所有**记录类型。
+
+    真机 E2E 里客户端 `run.finish` 漏了 `record_id` 被服务端拒 —— 那是**正确行为**，
+    这里把它固化成回归：任何类型缺 `record_id` / `seq` / `ts` / `ts_unix_ms` / `mono_ns`
+    都必须被拒（防止以后有人为了"兼容"放宽校验）。
+    """
+    from app.models import records as MOD
+
+    samples = {
+        "run.register": {"client_run_id": "c1", "run_name": "r1", "project": "p1",
+                         "nodes": [{"node_id": "n1", "role": "trainer"}]},
+        "run.heartbeat": {"status": "running", "counters": {}},
+        "run.finish": {"status": "finished", "finished_at_unix_ms": R.now_ms()},
+        "metrics": {"stream": "train", "step": 1, "values": {"train/loss": 1.0}},
+        "event": {"event_id": str(uuid.uuid4()), "kind": "checkpoint.saved", "severity": "info"},
+        "hw.sample": {"node_id": "n1", "sample_seq": 1, "interval_s": 5.0,
+                      "cards": [{"card_id": 0, "util_pct": 90}]},
+        "sys.snapshot": {"node_id": "n1", "snapshot_id": str(uuid.uuid4()),
+                         "host": {"hostname": "h", "os": "o", "arch": "aarch64"},
+                         "accelerator": {"model": "Ascend 910B4", "count": 8}},
+        "asset.register": {"asset_id": str(uuid.uuid4()), "kind": "checkpoint.dcp",
+                           "name": "n", "path": "/p", "location": {"node_id": "n1",
+                           "storage": "local"}, "size_bytes": 1},
+        "dataset.register": {"dataset_id": str(uuid.uuid4()), "name": "d", "role": "train",
+                             "format": "json", "path": "/d", "sha256": "a" * 64,
+                             "previewable": True},
+    }
+    assert set(samples) == set(MOD._VALIDATORS), "记录类型与校验器表不一致"
+    base = {"record_id": str(uuid.uuid4()), "seq": 1,
+            "ts": R.iso_from_ms(R.now_ms()), "ts_unix_ms": R.now_ms(), "mono_ns": 1}
+    for rtype, payload in samples.items():
+        validator = MOD._VALIDATORS[rtype]
+        ok = dict(base, type=rtype, **payload)
+        validator(ok)   # 完整记录应当通过
+        for field in ("record_id", "seq", "ts", "ts_unix_ms", "mono_ns"):
+            broken = dict(ok)
+            broken.pop(field)
+            try:
+                validator(broken)
+            except MOD._Rejected:
+                continue
+            raise AssertionError(f"{rtype} 缺少 {field} 时竟然通过了校验")

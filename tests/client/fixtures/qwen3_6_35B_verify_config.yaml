@@ -1,0 +1,49 @@
+# 训练配置 fixture（MindSpeed-MM / Qwen3.6-35B-A3B verify）
+#
+# 来源：`docs/recon/cp0-recon.md` §7.2（**真实** grep 命中：`val_interval: 0` 位于
+#       examples/qwen3_6/qwen3_6_35B_verify_config.yaml:155）与 §3.3⑤（真实 YAML 里的
+#       save_path / save / save_interval / ckpt_manager / no_save_optim / no_save_rng /
+#       save_format / load 等键）。
+# 其余键（train_iters / global_batch_size / lr / min_lr / lr_decay_style / weight_decay /
+# seq_length）为契约 F14 要求白名单必须覆盖的键，此处按真实 YAML 的层级结构给出。
+# 用途：`extract_config_summary()` 的白名单抽取 + UI 判断"是否启用验证"。
+seed: 1234
+data:
+  dataset_param:
+    dataset_dir: ./data/mocked_vl_data_tiny
+    dataset: ./data/mocked_vl_data_tiny/mock_data_pic_num_1_textlen_64.json
+    cutoff_len: 512
+    template: qwen3_vl_nothink
+    preprocess_on_fly: true
+  val_dataset_param:
+    dataset: ./data/mllm_format_llava_instruct_data_val.json
+    cutoff_len: 512
+    template: qwen3_vl_nothink
+
+training:
+  train_iters: 30
+  micro_batch_size: 1
+  gradient_accumulation_steps: 1
+  global_batch_size: 8
+  lr: 1.0e-5
+  min_lr: 1.0e-7
+  lr_decay_style: cosine
+  lr_warmup_ratio: 0.1
+  weight_decay: 0.01
+  clip_grad: 1.0
+  seq_length: 512
+  save_interval: 10
+  val_interval: 0
+  save: ./save_path
+  save_path: ./profiling
+  load: ./ckpt/hf_path/Qwen3.6-35B-A3B
+  ckpt_manager: dcp
+  save_format: dcp
+  no_save_optim: True
+  no_save_rng: True
+  optimizer: adamw_swap
+  attn_implementation: flash_attention_2
+  fully_shard_parallel_size: auto
+  ulysses_parallel_size: 1
+  expert_parallel_size: 1
+  # 下面这行演示"注释里的假键"不应被抽取：# train_iters: 99999

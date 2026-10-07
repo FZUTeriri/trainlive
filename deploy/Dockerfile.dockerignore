@@ -1,0 +1,15 @@
+# 构建上下文 = 仓库根；排除仓库里的大件与密钥，避免把私钥/历史数据塞进镜像层。
+.git/
+.gitignore
+docs/
+tests/
+deploy/certs/
+deploy/secrets/
+*.tar.gz
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+.venv/
+web/static/vendor/*.map
+
+# 保留：server/ web/ client/ archiver/ tools/ deploy/{Dockerfile,wheelhouse} server/requirements.txt

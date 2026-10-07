@@ -128,7 +128,7 @@
     <div class="sec-head"><h3 class="h3">节点明细</h3></div>
     <div class="tablewrap">
       <table class="tbl">
-        <thead><tr><th>节点</th><th>主机名 / IP</th><th>NPU</th><th>驱动 / CANN</th><th>本地盘余量</th><th>最近心跳</th></tr></thead>
+        <thead><tr><th>节点</th><th>主机名 / IP</th><th>NPU</th><th>驱动 / CANN</th><th>平均利用率</th><th>平均显存</th><th>本地盘余量</th><th>最近心跳</th></tr></thead>
         <tbody>
           {% for node in nodes %}
             <tr>
@@ -136,6 +136,13 @@
               <td class="mono small">{{ node.hostname | dash }}<br>{{ node.ip | dash }}</td>
               <td>{{ node.npu_model | dash }} × {{ node.npu_count | fmt_int }}</td>
               <td class="small">{{ node.driver_version | dash }} / {{ node.cann_version | dash }}</td>
+              {# 服务端用 `has_hw` 区分「真 0%」与「还没有采样」：没数据必须显示 — #}
+              <td class="num" title="{% if node.has_hw is sameas false %}该节点还没有硬件采样（has_hw=false）{% else %}最新采样的非空 util_pct 均值{% endif %}">
+                {% if node.has_hw is sameas false %}—{% else %}{{ node.avg_util_pct | fmt_pct }}{% endif %}
+              </td>
+              <td class="num">
+                {% if node.has_hw is sameas false %}—{% else %}{{ node.avg_hbm_pct | fmt_pct }}{% endif %}
+              </td>
               <td class="num">
                 {% if node.disk.free_bytes is not none %}
                   {{ node.disk.free_bytes | fmt_bytes }} / {{ node.disk.total_bytes | fmt_bytes }}

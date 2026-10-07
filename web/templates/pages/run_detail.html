@@ -85,13 +85,16 @@
         {% if hw_latest.age_s is not none %}采样于 {{ hw_latest.age_s | fmt_ago }}{% else %}无硬件采样{% endif %}
       </div>
     </div>
+    {% set run_health = run.health if run.health is mapping else {} %}
     <div class="kpi">
       <div class="kpi-label">采集健康</div>
       <div class="kpi-value kpi-value-text">
-        <span class="dot-sm hl-{{ run.health.level }}"></span>
-        <span>{{ run.health.label }}</span>
+        <span class="dot-sm hl-{{ run_health.level | default('unknown', true) }}"></span>
+        <span>{{ run_health.label | default('未知', true) }}</span>
       </div>
-      <div class="kpi-sub muted">缺口 {{ run.health.missing_total | fmt_int }} 点 · 丢弃 {{ run.health.lost | fmt_int }}</div>
+      <div class="kpi-sub muted">
+        缺口 {{ run_health.missing_total | fmt_int }} 点 · 丢弃 {{ run_health.lost | fmt_int }}
+      </div>
     </div>
   </div>
 

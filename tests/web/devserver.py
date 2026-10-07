@@ -41,7 +41,9 @@ from fakes import (  # noqa: E402
 )
 
 
-def build_store(cards: int, val_interval: object, with_val: bool) -> FakeStore:
+def build_store(cards: int, val_interval: object, with_val: bool, *, minimal: bool = False) -> FakeStore:
+    if minimal:
+        return _minimal_store()
     data = seed_data()
     nodes = [{"node_id": "cp0", "role": "trainer", "hostname": "cp0-train-01", "ip": "10.254.83.235", "world_size": cards, "rank_offset": 0}]
     run = make_run(val_interval=val_interval, nodes=nodes)
@@ -72,6 +74,44 @@ def build_store(cards: int, val_interval: object, with_val: bool) -> FakeStore:
     return fake
 
 
+def _minimal_store() -> FakeStore:
+    """真机事故现场：首次冒烟的最小 run。"""
+    run = {
+        "run_id": "min-smoke-0001",
+        "run_name": "smoke-min",
+        "project": "default",
+        "status": "running",
+        "counters": {"batches_total": 1, "records_applied": 1},
+        "health": None,
+    }
+    fake = FakeStore()
+    for name, value in {
+        "list_projects": [],
+        "list_runs": {"runs": [run], "next_cursor": None, "total_estimate": 1},
+        "get_run": run,
+        "get_run_metrics": {},
+        "get_run_events": {},
+        "get_run_hw_latest": None,
+        "get_run_hw": {},
+        "get_run_system": None,
+        "get_run_config_raw": None,
+        "get_run_assets": [],
+        "get_run_incremental": {"next_seq": 1},
+        "list_nodes": [],
+        "list_nodes_hw_latest": {},
+        "list_assets": {},
+        "list_datasets": {},
+        "get_dataset": None,
+        "list_archive_jobs": {},
+        "get_archive_job": None,
+        "get_stats": {},
+        "archive_usage": {},
+        "create_archive_job": {},
+    }.items():
+        fake.returns(name, value)
+    return fake
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="trainlive UI 本地预览（假数据）")
     parser.add_argument("--port", type=int, default=18080)
@@ -79,6 +119,17 @@ def main() -> int:
     parser.add_argument("--cards", type=int, default=8, help="每节点卡数（QWEN6 用 4）")
     parser.add_argument("--val-interval", default="0", help="config.key_params.val_interval")
     parser.add_argument("--with-val", action="store_true", help="带 val/loss 数据")
+    parser.add_argument(
+        "--minimal-run",
+        action="store_true",
+        help="复现真机冒烟现场：最小 run（1 个 batch、counters 只有两个键、health=null、无 hw/config）",
+    )
+    parser.add_argument(
+        "--basic-auth",
+        default=None,
+        metavar="USER:PASS",
+        help="在应用前加一层 HTTP Basic 认证（等价于 nginx auth_basic，F12），用于验证实时轮询不会反复弹框",
+    )
     args = parser.parse_args()
 
     val_interval: object = args.val_interval
@@ -87,7 +138,7 @@ def main() -> int:
     except ValueError:
         pass
 
-    fake = build_store(args.cards, val_interval, args.with_val)
+    fake = build_store(args.cards, val_interval, args.with_val, minimal=args.minimal_run)
     sys.modules["app.store"] = fake
 
     import app as app_pkg  # noqa: PLC0415
@@ -101,7 +152,48 @@ def main() -> int:
     app = FastAPI(title="trainlive UI preview")
     app.include_router(pages.router)
 
-    print(f"trainlive UI 预览： http://{args.host}:{args.port}/  （卡数={args.cards}, val_interval={val_interval}, with_val={args.with_val}）")
+    if args.basic_auth:
+        import base64  # noqa: PLC0415
+        import secrets  # noqa: PLC0415
+        import threading  # noqa: PLC0415
+
+        from fastapi.responses import Response  # noqa: PLC0415
+        from starlette.middleware.base import BaseHTTPMiddleware  # noqa: PLC0415
+
+        user, _, password = args.basic_auth.partition(":")
+        counter = {"n": 0}
+        lock = threading.Lock()
+
+        class BasicAuthMiddleware(BaseHTTPMiddleware):
+            """语义与 nginx `auth_basic` 一致；每次挑战都打日志（用于证明"只弹一次"）。"""
+
+            async def dispatch(self, request, call_next):  # type: ignore[override]
+                header = request.headers.get("authorization", "")
+                if header.startswith("Basic "):
+                    try:
+                        decoded = base64.b64decode(header[6:]).decode("utf-8", "replace")
+                        got_user, _, got_password = decoded.partition(":")
+                        if secrets.compare_digest(got_user, user) and secrets.compare_digest(got_password, password):
+                            return await call_next(request)
+                    except Exception:
+                        pass
+                with lock:
+                    counter["n"] += 1
+                    seq = counter["n"]
+                print(f"[basic-auth] challenge #{seq} -> {request.method} {request.url.path}", flush=True)
+                return Response(
+                    "401 Unauthorized",
+                    status_code=401,
+                    headers={"WWW-Authenticate": 'Basic realm="trainlive"'},
+                )
+
+        app.add_middleware(BasicAuthMiddleware)
+
+    print(
+        f"trainlive UI 预览： http://{args.host}:{args.port}/  "
+        f"（卡数={args.cards}, val_interval={val_interval}, with_val={args.with_val}, basic_auth={bool(args.basic_auth)}）",
+        flush=True,
+    )
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0
 

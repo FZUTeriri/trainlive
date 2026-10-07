@@ -12,7 +12,7 @@ from ..db import migrate, pool
 from ..db import queries as Q
 from ..db import settings
 from ..models import records as R
-from .deps import require_admin
+from .deps import require_admin, require_node
 from .errors import ApiError
 
 log = logging.getLogger("trainlive.api.ops")
@@ -40,14 +40,23 @@ def healthz(response: Response) -> dict:
 
 # --------------------------------------------------------------------------- O2
 @router.get("/capabilities")
-def capabilities() -> dict:
+def capabilities(node: dict = Depends(require_node)) -> dict:
+    """节点能力协商端点（docs/03 §5 v1.3 安全边界）。
+
+    **必须 Bearer（`require_node`）**：真机 E2E 发现节点侧 `doctor` 取 capabilities 被 nginx
+    basic auth 挡成 401；节点不允许持有 UI 口令，因此该端点归节点通道
+    （nginx 侧需 `location = /api/v1/capabilities { auth_basic off; }`）。
+    UI 页面不通过 HTTP 调它（页面走 `store.py`），所以加 Bearer 不影响前端。
+    """
     return {
         "schema_version": R.SCHEMA_VERSION,
         "server_version": __version__,
+        "node_id": node["node_id"],
         "features": [
             "hw.sample", "metrics", "events", "sys.snapshot", "asset.register",
             "dataset.register", "batch.idempotency", "gzip.request",
             "files.preview", "incremental", "archive.push-upload", "archive.lease",
+            "archive.lease_endpoint", "archive.link_to", "archive.probe",
             "hw.rollup_1m", "decimation.minmax", "decimation.lttb",
         ],
         "limits": {
@@ -99,8 +108,15 @@ def retention_policy() -> dict:
 @router.post("/admin/retention/run")
 def retention_run(payload: dict = Body(default={}),
                   _admin: str = Depends(require_admin)) -> dict:
+    """手工触发保留清理（cron 容器每日也调它）。
+
+    可选 `max_backfill_buckets`：单次补齐分钟聚合的上限（默认 5000）。
+    返回 `deferred_buckets > 0` 表示还有旧样本因聚合未补齐而**有意保留**，下次再清。
+    """
     days = payload.get("days")
-    return Q.run_retention(days=int(days) if days is not None else None)
+    budget = payload.get("max_backfill_buckets")
+    return Q.run_retention(days=int(days) if days is not None else None,
+                           max_backfill_buckets=int(budget) if budget is not None else 5000)
 
 
 # --------------------------------------------------------------------------- 追加：迁移（部署/测试便利）

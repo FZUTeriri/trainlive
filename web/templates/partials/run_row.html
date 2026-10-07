@@ -1,30 +1,44 @@
-{# run 列表行（/runs 页与片段共用） #}
-<tr class="runrow" data-run-id="{{ run.run_id }}">
+{# run 列表行（/runs 页与片段共用）
+
+   健壮性纪律（真机事故后加固）：
+   * 本 partial 必须能**独立渲染**（HTMX 片段路由直接渲染它），任何字段缺失都不得抛异常；
+   * 对原始透传结构（counters / health）一律先做类型收敛再取值，缺失键用 `.get()`；
+   * 过滤器对 None / Undefined 都会输出 `—`，但这里仍显式收敛，双保险。
+#}
+{% set hw_health = run.health if run.health is mapping else {} %}
+{% set hw_counters = run.counters if run.counters is mapping else {} %}
+<tr class="runrow" data-run-id="{{ run.run_id | dash }}">
   <td class="cb">
-    <input type="checkbox" class="tl-compare" value="{{ run.run_id }}" aria-label="选择 {{ run.run_name }} 用于对比">
+    <input type="checkbox" class="tl-compare" value="{{ run.run_id | dash }}" aria-label="选择 {{ run.run_name | dash }} 用于对比">
   </td>
   <td>
-    <a class="runlink" href="/runs/{{ run.run_id }}">{{ run.run_name }}</a>
-    <div class="muted small mono">{{ run.run_id }}</div>
+    <a class="runlink" href="/runs/{{ run.run_id | dash }}">{{ run.run_name | dash }}</a>
+    <div class="muted small mono">{{ run.run_id | dash }}</div>
   </td>
-  <td><span class="badge">{{ run.project }}</span></td>
-  <td><span class="pill {{ run.status_class }}">{{ run.status_label }}</span></td>
+  <td><span class="badge">{{ run.project | dash }}</span></td>
+  <td><span class="pill {{ run.status_class | default('st-unknown', true) }}">{{ run.status_label | default('未知', true) }}</span></td>
   <td class="num">{{ run.started_at_unix_ms | ts_tag }}</td>
   <td class="num">{{ run.duration_s | fmt_duration }}</td>
   <td>
     {% if run.last_step is not none %}
       <div class="bar bar-sm"><i style="width: {{ '%.1f' % (run.progress_pct or 0) }}%"></i></div>
-      <span class="num small">{{ run.last_step | fmt_int }} / {{ run.total_steps | fmt_int if run.total_steps is not none else '—' }}</span>
+      <span class="num small">{{ run.last_step | fmt_int }} / {{ run.total_steps | fmt_int }}</span>
     {% else %}<span class="muted">—</span>{% endif %}
   </td>
   <td class="num">{{ run.loss | fmt_num(4) }}</td>
   <td class="num">
-    {% if run.val_loss is not none %}{{ run.val_loss | fmt_num(4) }}
-    {% else %}<span class="muted" title="当前日志没有验证行 —— 未启用验证（F7），不显示 0">未启用验证</span>{% endif %}
+    {% if run.val_loss is not none %}
+      {{ run.val_loss | fmt_num(4) }}
+      {% if run.val_loss_is_best %}<span class="muted small" title="服务端只给了最优 val/loss（列表行无逐点值）">(最优)</span>{% endif %}
+    {% elif run.val_enabled is sameas false %}
+      <span class="muted" title="训练配置里 val_interval=0，验证被关闭（F14）—— 不是数据缺失，也不显示 0">未启用验证</span>
+    {% else %}
+      <span class="muted" title="配置未提供 val_interval 或尚无验证点，无法判断是否启用验证 —— 显示 — 而不是猜">—</span>
+    {% endif %}
   </td>
-  <td class="num">{{ run.nodes_label }}</td>
+  <td class="num">{{ run.nodes_label | dash }}</td>
   <td>
-    <span class="hw-avg num" title="最新一次采样的平均卡利用率">
+    <span class="hw-avg num" title="最新一次采样的平均卡利用率（采集不到时为 —，不显示 0）">
       {{ run.avg_util_pct | fmt_pct }}
     </span>
   </td>
@@ -33,9 +47,11 @@
     {% else %}<span class="muted">—</span>{% endif %}
   </td>
   <td>
-    <span class="dot-sm hl-{{ run.health.level }}"
-          title="{{ run.health.label }} · 缺口 {{ run.health.missing_total | fmt_int }} 点 · 丢弃 {{ run.health.lost | fmt_int }} · 解析未命中 {{ run.counters.parse_miss_total | fmt_int }}"></span>
-    <span class="small muted">{{ run.health.label }}</span>
-    {% if run.health.missing_total %}<span class="small muted num">（缺 {{ run.health.missing_total | fmt_int }}）</span>{% endif %}
+    {% set level = hw_health.level | default('unknown', true) %}
+    {% set label = hw_health.label | default('未知', true) %}
+    <span class="dot-sm hl-{{ level }}"
+          title="{{ label }} · 缺口 {{ hw_health.missing_total | fmt_int }} 点 · 丢弃 {{ hw_health.lost | fmt_int }} · 解析未命中 {{ hw_counters.get('parse_miss_total') | fmt_int }}"></span>
+    <span class="small muted">{{ label }}</span>
+    {% if hw_health.missing_total %}<span class="small muted num">（缺 {{ hw_health.missing_total | fmt_int }}）</span>{% endif %}
   </td>
 </tr>

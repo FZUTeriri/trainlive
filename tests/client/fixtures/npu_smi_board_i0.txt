@@ -1,0 +1,10 @@
+# `npu-smi info -t board -i 0` 输出
+#
+# 来源：`docs/recon/cp0-recon.md` §3.2 原文（CP0 NPU0 静态字段，逐字）。
+NPU ID:0                         Product Name:IT21HMDC_B2X       Model:NA
+Manufacturer:Huawei              Serial Number:10259C031676
+Software Version:25.5.1          Firmware Version:7.8.0.6.201     Compatibility:OK
+Board ID:0x67                    PCB ID:A         BOM ID:1
+PCIe Bus Info:0000:C1:00.0       Slot ID:0
+Class ID:NA                      PCI Vendor ID:0x19E5            PCI Device ID:0xD802
+Subsystem Vendor ID:0x19E5       Subsystem Device ID:0x3002       Chip Count:1

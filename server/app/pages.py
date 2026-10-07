@@ -39,7 +39,7 @@ from fastapi.responses import (
     RedirectResponse,
     Response,
 )
-from jinja2 import Environment, FileSystemLoader, select_autoescape
+from jinja2 import ChainableUndefined, Environment, FileSystemLoader, Undefined, select_autoescape
 from markupsafe import Markup
 
 log = logging.getLogger("trainlive.pages")
@@ -193,12 +193,18 @@ STATIC_DIR = WEB_ROOT / "static"
 
 
 def num(value: Any) -> float | None:
-    """转 float；`None`/非数值/NaN/Inf 一律 → `None`（**不是 0**）。"""
+    """转 float；`None`/非数值/NaN/Inf/缺失键 **一律 → `None`**（不是 0，也绝不抛异常）。
+
+    ⚠️ 真机事故教训：Jinja 对缺失键返回 `Undefined`，而 `float(Undefined)` 抛的是
+    `jinja2.UndefinedError`（**不是** TypeError/ValueError）。若这里不兜住，
+    模板里任何一个 `{{ missing_field | fmt_int }}` 都会把 500 抛穿（`/runs` 曾因此整页 500）。
+    显示层辅助函数的契约是"永不抛异常"，因此这里捕获 `Exception`。
+    """
     if value is None or isinstance(value, bool):
         return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except Exception:  # noqa: BLE001 - 含 jinja2.UndefinedError / TypeError / ValueError …
         return None
     return out if math.isfinite(out) else None
 
@@ -401,27 +407,42 @@ def fmt_ts_local_input(value: Any) -> str:
 
 
 def dash(value: Any) -> str:
+    """任何"空"（None / 缺失键 / 空串 / 空容器）→ `—`；其余转字符串，绝不抛异常。"""
     if value is None:
         return "—"
-    if isinstance(value, str) and not value.strip():
+    if isinstance(value, (list, tuple, dict, set)) and not value:
         return "—"
-    return str(value)
+    try:
+        text = str(value)
+    except Exception:  # noqa: BLE001 - 极端对象的 __str__ 也不能把页面带崩
+        return "—"
+    return text if text.strip() else "—"
 
 
 def mid_path(value: Any, head: int = 22, tail: int = 30) -> str:
-    """长路径中间省略（docs/02 §5.6）；完整值放 tooltip。"""
+    """长路径中间省略（docs/02 §5.6）；完整值放 tooltip。缺失 ⇒ `—`。"""
     if value is None:
         return "—"
-    text = str(value)
+    try:
+        text = str(value)
+    except Exception:  # noqa: BLE001
+        return "—"
+    if not text.strip():
+        return "—"
     if len(text) <= head + tail + 1:
         return text
     return f"{text[:head]}…{text[-tail:]}"
 
 
 def short_hash(value: Any, length: int = 12) -> str:
-    if value is None or value == "":
+    if value is None:
         return "—"
-    text = str(value)
+    try:
+        text = str(value)
+    except Exception:  # noqa: BLE001
+        return "—"
+    if not text:
+        return "—"
     return text if len(text) <= length else f"{text[:length]}…"
 
 
@@ -450,13 +471,67 @@ def event_label(value: Any) -> str:
     return EVENT_KIND_LABELS.get(key, key)
 
 
+class DisplayUndefined(ChainableUndefined):
+    """显示层专用的"宽容 Undefined"：缺失键**既不抛异常，也遵循"缺失 ⇒ —"的纪律**。
+
+    真机事故（`/runs` 500）暴露的问题：Jinja 对缺失键返回 `Undefined`，
+    而 `str()`/迭代/长度/属性链都会抛 `UndefinedError`，任何一个模板笔误或
+    服务端字段变化都会把整页打成 500。生产界面不该因为一个字段缺失就白屏。
+
+    因此本类提供：
+    * 属性/下标**链式**访问返回自身（`run.health.label` 不再炸）；
+    * `__call__` 返回自身（`x.items()` 不再炸）；
+    * 迭代为空、长度为 0、布尔为 False；
+    * 渲染为 `—`（与全站"缺失即 —，绝不用 0 冒充"一致）。
+
+    取舍：宽容会掩盖**拼写错误**，所以配套两道防线 ——
+    ① 视图模型显式给全模板用到的键（`norm_*` + `test_every_filter_consumed_field_is_present_in_view_model`）；
+    ② 页面测试断言真实内容（键名写错就取不到值，断言会失败）。
+    """
+
+    __slots__ = ()
+
+    def __str__(self) -> str:
+        return "—"
+
+    def __iter__(self):
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __call__(self, *args: Any, **kwargs: Any) -> "DisplayUndefined":
+        return self
+
+
+def _json_default(value: Any) -> Any:
+    """`tojson` 的兜底序列化：缺失键 → `null`，集合 → 列表，其余 → 字符串。
+
+    没有它时，`{{ some_missing_key | tojson }}` 会抛 `TypeError` 把页面打成 500。
+    """
+    if isinstance(value, Undefined):
+        return None
+    if isinstance(value, (set, frozenset, tuple)):
+        return list(value)
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _build_env() -> Environment:
     env = Environment(
         loader=FileSystemLoader(str(TEMPLATES_DIR)),
         autoescape=select_autoescape(["html", "xml", "j2"]),
         trim_blocks=True,
         lstrip_blocks=True,
+        undefined=DisplayUndefined,
     )
+    # 内嵌 JSON（`<script type="application/json">`）里出现缺失键时输出 null，而不是 500
+    env.policies["json.dumps_kwargs"] = {"default": _json_default}
     env.filters.update(
         {
             "fmt_bytes": fmt_bytes,
@@ -568,20 +643,62 @@ def call(name: str, *args: Any, issues: PageIssues | None = None, default: Any =
 # 4. 视图模型（模板只消费这里产出的字段，模板内不做取数、不做算术）
 # --------------------------------------------------------------------------- #
 
+#: 采集健康相关的计数器键：**只有这些键存在**才敢对采集健康下结论（否则"未知"）。
+HEALTH_COUNTER_KEYS = (
+    "dropped_total",  # 服务端归一后的名字（旧名 records_dropped_total 也认）
+    "records_sent_total",
+    "records_dropped_total",
+    "batches_replayed_total",
+    "parse_miss_total",
+    "npu_sample_fail_total",
+    "http_fail_total",
+    "last_http_ok_unix_ms",
+    "buffer_backlog_batches",
+)
 
-def norm_health(counters: Any, expected_missing: Any = None, *, extra: str | None = None) -> dict:
-    """采集健康角标（docs/02 §5.6：绿=无缺口；黄=<1%；红=≥1% 或 http_fail 持续 >5 min）。"""
+
+def norm_counters(counters: Any) -> dict:
+    """把原始 `counters`（形状不保证）归一成**模板可安全直取**的 dict。
+
+    所有健康计数键都会被显式补齐（缺失 ⇒ `None` ⇒ 显示 `—`），
+    这样模板即使写 `run.counters.parse_miss_total` 也不会拿到 `Undefined`（真机事故根因）。
+    原始键一并保留（`batches_total` 这类服务端自有键不丢），但值可能是任意形态，
+    模板侧对它们一律用 `.get()`。
+    """
+    data = dict(as_mapping(counters))
+    for key in HEALTH_COUNTER_KEYS:
+        value = data.get(key)
+        normalized = ms_from(value) if key == "last_http_ok_unix_ms" else num(value)
+        data[key] = normalized
+    return data
+
+
+#: 服务端 `health.label` → 本界面色级/文案（口径由服务端定义：ok / warn / bad）
+SERVER_HEALTH_LEVELS = {
+    "ok": ("green", "采集正常"),
+    "warn": ("yellow", "有轻微丢点"),
+    "bad": ("red", "采集异常"),
+}
+
+
+def norm_health(
+    counters: Any,
+    expected_missing: Any = None,
+    *,
+    server_health: Any = None,
+    extra: str | None = None,
+) -> dict:
+    """采集健康角标（docs/02 §5.6：绿=无缺口；黄=<1%；红=≥1% 或 http_fail 持续 >5 min）。
+
+    `server-health`（record-design 已把 `health` 稳定成对象）**优先**：它是服务端口径，
+    避免"服务端说 bad、页面算成绿"这类两套口径打架。缺它时按 `counters` 自算（兼容旧形态）。
+
+    注意：只有 `counters` 里**真的含健康计数器**时才能下结论。首次冒烟的最小 run 里
+    `counters` 只有 `{batches_total, records_applied}` —— 此时必须返回"未知（无采集计数）"，
+    不能因为"没有丢点字段"就谎报"采集正常"。
+    """
     counters = as_mapping(counters)
-    has_counters = bool(counters) or bool(expected_missing)
-    sent = num(counters.get("records_sent_total"))
-    dropped = num(counters.get("records_dropped_total")) or 0.0
-    replay = num(counters.get("batches_replayed_total")) or 0.0
-    parse_miss = num(counters.get("parse_miss_total")) or 0.0
-    npu_fail = num(counters.get("npu_sample_fail_total")) or 0.0
-    http_fail = num(counters.get("http_fail_total")) or 0.0
-    last_ok = ms_from(counters.get("last_http_ok_unix_ms"))
-    backlog = num(counters.get("buffer_backlog_batches")) or 0.0
-
+    health_keys_present = [key for key in HEALTH_COUNTER_KEYS if key in counters]
     missing_total = 0.0
     # `expected_missing` 由服务端放在 `runs.counters.expected_missing`（§2.10），
     # 也可能由调用方直接传入；两者取其一，避免把缺口算成 0。
@@ -589,8 +706,21 @@ def norm_health(counters: Any, expected_missing: Any = None, *, extra: str | Non
         expected_missing = counters.get("expected_missing")
     if isinstance(expected_missing, Mapping):
         missing_total = _sum_nums(expected_missing.values()) or 0.0
-    else:
+    elif expected_missing is not None:
         missing_total = _sum_nums(as_list(expected_missing)) or 0.0
+
+    has_counters = bool(health_keys_present) or bool(expected_missing)
+
+    sent = num(counters.get("records_sent_total"))
+    dropped = num(counters.get("records_dropped_total"))
+    if dropped is None:
+        dropped = num(counters.get("dropped_total")) or 0.0
+    replay = num(counters.get("batches_replayed_total")) or 0.0
+    parse_miss = num(counters.get("parse_miss_total")) or 0.0
+    npu_fail = num(counters.get("npu_sample_fail_total")) or 0.0
+    http_fail = num(counters.get("http_fail_total")) or 0.0
+    last_ok = ms_from(counters.get("last_http_ok_unix_ms"))
+    backlog = num(counters.get("buffer_backlog_batches")) or 0.0
 
     lost = dropped + missing_total
     denom = (sent or 0.0) + lost
@@ -605,7 +735,7 @@ def norm_health(counters: Any, expected_missing: Any = None, *, extra: str | Non
             stale_http = age_s > 300
 
     level = "unknown"
-    label = "无采集数据"
+    label = "无采集计数"
     if has_counters:
         if lost == 0 and http_fail == 0 and parse_miss == 0 and npu_fail == 0:
             level, label = "green", "采集正常"
@@ -613,6 +743,16 @@ def norm_health(counters: Any, expected_missing: Any = None, *, extra: str | Non
             level, label = "red", "采集异常"
         else:
             level, label = "yellow", "有轻微丢点"
+
+    # 服务端 health 优先（形态已稳定：{label: ok|warn|bad, missing_total, lost, loss_ratio}）
+    server = as_mapping(server_health)
+    server_label = str(server.get("label") or "").strip().lower()
+    if server_label in SERVER_HEALTH_LEVELS:
+        level, label = SERVER_HEALTH_LEVELS[server_label]
+        missing_total = num(server.get("missing_total")) or missing_total
+        lost = num(server.get("lost")) or lost
+        ratio = num(server.get("loss_ratio")) or ratio
+        dropped = num(server.get("dropped_total")) or dropped
 
     details = [
         {"key": "已发送记录", "value": fmt_int(sent)},
@@ -781,10 +921,18 @@ def norm_run(raw: Any) -> dict | None:
     asset_summary = as_mapping(raw.get("asset_summary"))
     archive_state = pick(asset_summary, "archive_state") or raw.get("archive_state")
 
-    # 列表页的"平均卡利用率 / 最高温度"：优先取服务端聚合值，其次取最新逐卡采样
+    # 列表页的"平均卡利用率 / 最高温度"：优先取服务端聚合值，其次取最新逐卡采样。
+    # `latest_util_pct` = server-core 在 `_run_brief` 里追加的列表列（Lead 裁决 ①）；
+    # 未追加 / 采集不到时为 None ⇒ 显示 `—`（**不允许显示 0**）。
     avg_util = first_num(
         raw,
-        (("latest_hw", "avg_util_pct"), ("latest_hw", "avg", "util_pct"), ("latest_hw", "util_pct"), ("avg_util_pct",)),
+        (
+            ("latest_util_pct",),
+            ("latest_hw", "avg_util_pct"),
+            ("latest_hw", "avg", "util_pct"),
+            ("latest_hw", "util_pct"),
+            ("avg_util_pct",),
+        ),
     )
     max_temp = first_num(raw, (("latest_hw", "max_temp_celsius"), ("latest_hw", "temp_celsius"), ("max_temp_celsius",)))
     if (avg_util is None or max_temp is None) and hw_latest["nodes"]:
@@ -829,8 +977,8 @@ def norm_run(raw: Any) -> dict | None:
         "nodes_label": (
             f"{len(nodes)} 节点 × {card_count} 卡" if nodes and card_count else ("—" if not card_count else f"{card_count} 卡")
         ),
-        "health": norm_health(counters, expected_missing),
-        "counters": dict(as_mapping(counters)),
+        "health": norm_health(counters, expected_missing, server_health=raw.get("health")),
+        "counters": norm_counters(counters),
         "asset_count": as_int(asset_summary.get("count")) or (len(assets) or None),
         "asset_total_bytes": first_num(asset_summary, (("total_bytes",), ("size_bytes",))) or _sum_nums(a["size_bytes"] for a in assets),
         "archive_state": archive_state,
@@ -1295,9 +1443,19 @@ def norm_assets(payload: Any) -> list[dict]:
         location = as_mapping(asset.get("location"))
         state = archive.get("state") or asset.get("archive_state") or "none"
         completeness = as_mapping(asset.get("completeness"))
-        complete = completeness.get("complete")
+        # 服务端现已把判据**展平**到资产顶层（`complete` / `shard_count` / `shard_expected` /
+        # `checkpointed_iteration`）；旧的嵌套 `completeness.*` 仍作为回退，两种形状都吃。
+        complete = asset.get("complete")
+        if complete is None:
+            complete = completeness.get("complete")
         if complete is None and asset.get("incomplete") is not None:
             complete = not bool(asset.get("incomplete"))
+        shard_count = as_int(asset.get("shard_count"))
+        if shard_count is None:
+            shard_count = as_int(completeness.get("shards"))
+        checkpointed_iteration = as_int(asset.get("checkpointed_iteration"))
+        if checkpointed_iteration is None:
+            checkpointed_iteration = as_int(completeness.get("checkpointed_iteration"))
         out.append(
             {
                 "asset_id": asset.get("asset_id") or asset.get("id"),
@@ -1324,9 +1482,10 @@ def norm_assets(payload: Any) -> list[dict]:
                 "job_id": archive.get("job_id"),
                 # F13（v1.1）：checkpoint 是否写完的判据（不是"目录存在"）
                 "complete": complete,
-                "incomplete_reason": completeness.get("reason"),
-                "checkpointed_iteration": as_int(completeness.get("checkpointed_iteration")),
-                "shard_count": as_int(completeness.get("shards")),
+                "incomplete_reason": completeness.get("reason") or asset.get("incomplete_reason"),
+                "checkpointed_iteration": checkpointed_iteration,
+                "shard_count": shard_count,
+                "shard_expected": as_int(asset.get("shard_expected")) or as_int(completeness.get("shard_expected")),
                 "incomplete": complete is False,
                 "dedup_ratio": num(asset.get("dedup_ratio")),
                 "unique_bytes": num(asset.get("unique_bytes")),
@@ -1503,6 +1662,15 @@ def norm_nodes(payload: Any) -> list[dict]:
                         "total_bytes": num(mount_map.get("size_bytes")) or num(mount_map.get("total_bytes")),
                     }
                     break
+        # `has_hw=false` 表示该节点**还没有任何硬件采样**：此时 `avg_util_pct` 即使给了 0
+        # 也不是"真的 0%"，必须显示 `—`（服务端已明确区分"真 0"与"没数据"）。
+        has_hw = node.get("has_hw")
+        avg_util = first_num(node, (("avg_util_pct",),))
+        if has_hw is False:
+            avg_util = None
+        avg_hbm = first_num(node, (("avg_hbm_pct",),))
+        if has_hw is False:
+            avg_hbm = None
         out.append(
             {
                 "node_id": node.get("node_id") or "—",
@@ -1515,6 +1683,9 @@ def norm_nodes(payload: Any) -> list[dict]:
                 "npu_model": npu.get("model") or node.get("npu_model"),
                 "npu_count": count,
                 "cards_label": f"{count} 卡" if count else "—",
+                "has_hw": None if has_hw is None else bool(has_hw),
+                "avg_util_pct": avg_util,
+                "avg_hbm_pct": avg_hbm,
                 "disk": {
                     "path": disk.get("path") or node.get("disk_path"),
                     "free_bytes": num(disk.get("free_bytes")),
@@ -1674,8 +1845,8 @@ def norm_incremental(payload: Any) -> dict:
             "last_step": as_int(run_raw.get("last_step")),
             "total_steps": as_int(run_raw.get("total_steps")),
             "eta_s": num(run_raw.get("eta_s")),
-            "health": norm_health(counters) if counters else None,
-            "counters": dict(as_mapping(counters)),
+            "health": norm_health(counters or {}, server_health=run_raw.get("health")),
+            "counters": norm_counters(counters or {}),
         },
         "metrics": metrics,
         "events": events,
@@ -2576,11 +2747,13 @@ def static_file(file_path: str) -> Response:
         return PlainTextResponse("not found", status_code=404)
     media_type = _STATIC_TYPES.get(target.suffix.lower()) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
     # vendored 资源内容不变，可长缓存；自有 js/css 短缓存便于迭代。
+    # ⚠️ 整个站由 nginx `auth_basic` 保护（F12），因此**必须**用 `private`：
+    #    `public` 会让共享缓存/中间代理存下"只有授权用户才能看"的内容。
     max_age = 604800 if "vendor" in target.parts else 300
     return FileResponse(
         target,
         media_type=media_type,
-        headers={"Cache-Control": f"public, max-age={max_age}"},
+        headers={"Cache-Control": f"private, max-age={max_age}"},
     )
 
 

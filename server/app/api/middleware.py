@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gzip
 import logging
+import time
 
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -87,3 +88,34 @@ class GzipRequestMiddleware:
             return {"type": "http.request", "body": b"", "more_body": False}
 
         await self.app(scope, replay_receive, send)
+
+
+class SlowRequestLogMiddleware:
+    """把超过 `TRAINLIVE_SLOW_REQUEST_MS` 的请求打成 WARN（等价 nginx 的 `rt=`）。
+
+    只追加日志，不改变任何响应行为；用于回答"UI 到底是哪个端点被拖慢"。
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = time.perf_counter()
+        status: int | None = None
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message.get("status")
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            if elapsed_ms >= settings.slow_request_ms():
+                log.warning("slow request %s %s -> %s %.0f ms",
+                            scope.get("method"), scope.get("path"), status, elapsed_ms)

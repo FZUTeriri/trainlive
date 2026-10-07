@@ -2,7 +2,7 @@
    卡数完全来自数据：`node.cards` 有几个就渲染几个（QWEN6 是 4 卡，CP0 是 8 卡），绝不硬编码 8。
    指标新鲜度按 F3 v1.1 的三级通道分别展示；本样本未刷新的指标显示 —，不用旧值冒充。 #}
 {% macro cell(label, text, metric) %}
-  {% set fu = freshness_map.get(metric) if freshness_map else none %}
+  {% set fu = freshness_map.get(metric) if (freshness_map is defined and freshness_map is mapping) else none %}
   <span title="{{ (fu.tier ~ ' · ' ~ fu.label ~ ' · 采集间隔 ' ~ fu.interval_hint) if fu else metric }}{% if fu and fu.age_s is not none %} · 上次 {{ fu.age_s | fmt_num(0) }} s 前{% elif fu %} · 本次样本未包含{% endif %}">{{ label }} {{ text }}</span>
 {% endmacro %}
 

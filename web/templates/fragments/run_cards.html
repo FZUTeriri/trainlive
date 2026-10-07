@@ -4,13 +4,15 @@
 {% if card_runs %}
   <div class="rcards">
     {% for run in card_runs %}
-      <a class="rcard" href="/runs/{{ run.run_id }}">
+      {# health 可能缺失/为 null ⇒ 整块降级为"未知"，绝不直接取属性 #}
+      {% set hw_health = run.health if run.health is mapping else {} %}
+      <a class="rcard" href="/runs/{{ run.run_id | dash }}">
         <div class="rcard-top">
-          <span class="pill {{ run.status_class }}">{{ run.status_label }}</span>
-          <span class="dot-sm hl-{{ run.health.level }}" title="{{ run.health.label }}"></span>
+          <span class="pill {{ run.status_class | default('st-unknown', true) }}">{{ run.status_label | default('未知', true) }}</span>
+          <span class="dot-sm hl-{{ hw_health.level | default('unknown', true) }}" title="{{ hw_health.label | default('未知', true) }}"></span>
         </div>
-        <div class="rcard-name">{{ run.run_name }}</div>
-        <div class="rcard-project muted">{{ run.project }}</div>
+        <div class="rcard-name">{{ run.run_name | dash }}</div>
+        <div class="rcard-project muted">{{ run.project | dash }}</div>
 
         <div class="rcard-loss">
           <span class="big num">{{ run.loss | fmt_num(4) }}</span>

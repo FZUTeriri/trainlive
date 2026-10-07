@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""tlive-archive —— 发起归档 / 查状态 / 重试 / 取消 / 等待（M1–M5）。
+
+    # 发起（需要管理员 token：F12 里归档属管理员动作）
+    tools/tlive-archive create --asset-id 2a3b… --source /path/iter_0000010 \\
+        --run-name chemcot --project qwen --needed-bytes 35433480192
+
+    # 危险操作：连源目录一起删（必须 --delete-source 且 --confirm-run-name 与 run 名完全相同）
+    tools/tlive-archive create ... --delete-source --confirm-run-name chemcot
+
+    tools/tlive-archive status --job-id aj-…        # 单作业
+    tools/tlive-archive list --state running        # 列表
+    tools/tlive-archive wait --job-id aj-… --timeout 3600
+    tools/tlive-archive retry --job-id aj-… [--force-verify]
+    tools/tlive-archive cancel --job-id aj-…
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _tlive import (EXIT_FAIL, EXIT_NODATA, EXIT_OK, add_common_args, emit, fail,  # noqa: E402
+                    human_bytes, make_client, run)
+
+ACTIVE = ("queued", "leased", "running", "verifying")
+
+
+def _fmt_job(j: dict) -> str:
+    p = j.get("progress") or {}
+    pct = p.get("pct")
+    return "%-24s %-10s %6s  %s/%s  %s" % (
+        j.get("job_id"), j.get("state"),
+        ("%.1f%%" % (pct * 100)) if isinstance(pct, (int, float)) else "-",
+        human_bytes(j.get("bytes_done")), human_bytes(j.get("bytes_total")),
+        j.get("target_path") or "")
+
+
+def cmd_create(args) -> int:
+    body = {
+        "asset_id": args.asset_id,
+        "source_path": args.source,
+        "target_root": args.target_root,
+        "run_name": args.run_name,
+        "project": args.project,
+        "asset_name": args.asset_name,
+        "method": args.method,
+        "verify": args.verify,
+        "delete_source": bool(args.delete_source),
+        "confirm_run_name": args.confirm_run_name,
+        "bwlimit_kbps": args.bwlimit_kbps,
+        "needed_bytes": args.needed_bytes,
+        "node_id": args.node,
+    }
+    client = make_client(args)
+
+    def _do() -> int:
+        resp = client.request("POST", "/api/v1/archive/jobs",
+                              json_body={k: v for k, v in body.items() if v is not None})
+        obj = resp.json() or {}
+        pre = obj.get("precheck") or {}
+        emit(args, obj, text="作业 %s（%s）\n目标：%s\n预检：剩余 %s，需要 %s，保留线 %s → %s"
+             % (obj.get("job_id"), obj.get("state"), obj.get("target_path"),
+                human_bytes(pre.get("target_free_bytes")), human_bytes(pre.get("needed_bytes")),
+                human_bytes(pre.get("reserve_bytes")), "通过" if pre.get("ok") else "拒绝"))
+        return EXIT_OK
+
+    return run(_do)
+
+
+def cmd_list(args) -> int:
+    client = make_client(args)
+
+    def _do() -> int:
+        qs = "&".join("%s=%s" % (k, v) for k, v in
+                      (("state", args.state), ("asset_id", args.asset_id), ("limit", args.limit))
+                      if v)
+        obj = client.request("GET", "/api/v1/archive/jobs" + ("?" + qs if qs else "")).json() or {}
+        jobs = obj.get("jobs") or []
+        if args.json:
+            emit(args, obj)
+        elif not jobs:
+            print("（无作业）")
+            return EXIT_NODATA
+        else:
+            for j in jobs:
+                print(_fmt_job(j))
+        return EXIT_OK
+
+    return run(_do)
+
+
+def cmd_status(args) -> int:
+    client = make_client(args)
+
+    def _do() -> int:
+        obj = client.request("GET", "/api/v1/archive/jobs/%s" % args.job_id).json() or {}
+        emit(args, obj)
+        if not args.json:
+            print(_fmt_job(obj))
+            v = obj.get("verification") or {}
+            if v:
+                print("复核：%s 文件=%s 字节=%s 抽哈希=%s 去重率=%s"
+                      % ("通过" if v.get("ok") else "失败(%s)" % v.get("reason"),
+                         v.get("file_count"), human_bytes(v.get("bytes")), v.get("hashes_checked"),
+                         obj.get("dedup_ratio")))
+            r = obj.get("readiness") or {}
+            if r and not r.get("ready"):
+                print("F13 未就绪：%s" % "；".join(r.get("reasons") or []))
+        return EXIT_OK
+
+    return run(_do)
+
+
+def cmd_wait(args) -> int:
+    client = make_client(args)
+    deadline = time.time() + args.max_wait
+    last = None
+    while time.time() < deadline:
+        obj = client.request("GET", "/api/v1/archive/jobs/%s" % args.job_id).json() or {}
+        state = obj.get("state")
+        if state != last:
+            print("%s → %s %s" % (time.strftime("%H:%M:%S"), state, _fmt_job(obj)))
+            last = state
+        if state not in ACTIVE:
+            if args.json:
+                emit(args, obj)
+            return EXIT_OK if state == "archived" else EXIT_FAIL
+        time.sleep(args.interval)
+    return fail("等待超时（%ss），作业仍在 %s" % (args.max_wait, last), code=EXIT_FAIL)
+
+
+def cmd_retry(args) -> int:
+    client = make_client(args)
+
+    def _do() -> int:
+        obj = client.request("POST", "/api/v1/archive/jobs/%s/retry" % args.job_id,
+                             json_body={"force_verify": bool(args.force_verify)}).json() or {}
+        emit(args, obj, text="已重试：%s（已传文件按 size 一致跳过）" % obj.get("state"))
+        return EXIT_OK
+
+    return run(_do)
+
+
+def cmd_cancel(args) -> int:
+    client = make_client(args)
+
+    def _do() -> int:
+        obj = client.request("POST", "/api/v1/archive/jobs/%s/cancel" % args.job_id,
+                             json_body={}).json() or {}
+        emit(args, obj, text="已请求取消：state=%s" % obj.get("state"))
+        return EXIT_OK
+
+    return run(_do)
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="tlive-archive", description="归档作业管理（M1–M5）")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("create", help="发起归档（M1）")
+    add_common_args(c)
+    c.add_argument("--asset-id", required=True)
+    c.add_argument("--source", required=True, help="源目录绝对路径（节点侧路径）")
+    c.add_argument("--target-root", default=None)
+    c.add_argument("--run-name", default=None, help="用于二次确认与目标目录命名")
+    c.add_argument("--project", default=None)
+    c.add_argument("--asset-name", default=None)
+    c.add_argument("--node", default=os.environ.get("NODE_ID"))
+    c.add_argument("--method", default="auto", choices=["auto", "push-upload", "rsync-ssh", "nfs-local"])
+    c.add_argument("--verify", default="manifest", choices=["manifest", "sha256"])
+    c.add_argument("--needed-bytes", type=int, default=None)
+    c.add_argument("--bwlimit-kbps", type=int, default=None)
+    c.add_argument("--delete-source", action="store_true",
+                   help="危险：归档校验通过后删除源目录（必须同时 --confirm-run-name）")
+    c.add_argument("--confirm-run-name", default=None)
+    c.set_defaults(func=cmd_create)
+
+    for name, fn, helptext in (("list", cmd_list, "列出作业（M2，lease=false）"),
+                               ("status", cmd_status, "作业详情（M3）")):
+        s = sub.add_parser(name, help=helptext)
+        add_common_args(s)
+        s.add_argument("--job-id", required=(name == "status"))
+        s.add_argument("--state", default=None)
+        s.add_argument("--asset-id", default=None)
+        s.add_argument("--limit", type=int, default=20)
+        s.set_defaults(func=fn)
+
+    s = sub.add_parser("wait", help="等待作业结束")
+    add_common_args(s)
+    s.add_argument("--job-id", required=True)
+    s.add_argument("--max-wait", type=float, default=3600,
+                   help="最长等待秒数（避免与公共参数 --timeout 冲突）")
+    s.add_argument("--interval", type=float, default=5)
+    s.set_defaults(func=cmd_wait)
+
+    s = sub.add_parser("retry", help="重试（M5，幂等续传）")
+    add_common_args(s)
+    s.add_argument("--job-id", required=True)
+    s.add_argument("--force-verify", action="store_true", help="改为逐文件 sha256 复核")
+    s.set_defaults(func=cmd_retry)
+
+    s = sub.add_parser("cancel", help="取消（M4）")
+    add_common_args(s)
+    s.add_argument("--job-id", required=True)
+    s.set_defaults(func=cmd_cancel)
+
+    args = p.parse_args(argv)
+    if args.cmd == "create" and args.delete_source:
+        if not args.confirm_run_name or args.confirm_run_name != args.run_name:
+            return fail("--delete-source 需要 --confirm-run-name 与 --run-name 完全相同"
+                        "（当前 run-name=%r confirm=%r）" % (args.run_name, args.confirm_run_name),
+                        code=2)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""tlive-dataset-add —— 登记数据集条目（M11 / ``dataset.register``）。
+
+    tools/tlive-dataset-add --name chemcot_train --role train \\
+        --path /home/finetune_qwen3_6_35B_4x/data/chemcot.json \\
+        --format json --tags chemcot,domain --scan-lines 100
+
+只读前 ``--scan-lines`` 行推断 ``schema.fields``（**不做全量扫描**，10 GB jsonl 全扫不可接受）；
+``--previewable/--no-previewable`` 控制服务端是否允许只读预览。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import uuid
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _tlive import (EXIT_OK, add_common_args, emit, fail, human_bytes, make_client,  # noqa: E402
+                    run)
+
+ROLES = ("train", "val", "eval", "test", "other")
+FORMATS = ("json", "jsonl", "parquet", "arrow", "hf-dataset-dir", "image-dir", "mixed")
+
+
+def manifest_sha256_dir(path: str) -> str:
+    """目录 ⇒ 清单哈希（``relpath\\tsize\\n`` 排序后 sha256，与 §2.7 同规则）。"""
+    lines = []
+    for dp, _dn, fn in os.walk(path):
+        for name in fn:
+            full = os.path.join(dp, name)
+            try:
+                size = os.path.getsize(full)
+            except OSError:
+                continue
+            rel = os.path.relpath(full, path).replace(os.sep, "/")
+            lines.append("%s\t%d\n" % (rel, size))
+    h = hashlib.sha256()
+    for line in sorted(lines):
+        h.update(line.encode("utf-8"))
+    return h.hexdigest()
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def scan_fields(path: str, fmt: str, max_lines: int) -> tuple:
+    """只读前 N 行推断字段名/类型 + 顺带数样本数（大文件不做全量解析）。"""
+    fields = []
+    samples = None
+    if not os.path.isfile(path):
+        return fields, None, True
+    try:
+        if fmt in ("jsonl",):
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                first = None
+                n = 0
+                for i, line in enumerate(fh):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    n += 1
+                    if first is None:
+                        try:
+                            first = json.loads(line)
+                        except ValueError:
+                            break
+                    if n >= max_lines:
+                        break
+            if isinstance(first, dict):
+                fields = [{"name": k, "type": _typename(v)} for k, v in first.items()]
+            elif isinstance(first, list):
+                fields = [{"name": "items", "type": "array<%s>" % _typename(first[0])}] if first else []
+        elif fmt in ("json",):
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                head = fh.read(8 * 1024 * 1024)
+            try:
+                obj = json.loads(head)
+            except ValueError:
+                obj = None
+            if isinstance(obj, list):
+                samples = len(obj) if head.rstrip().endswith("]") else None
+                item = obj[0] if obj else None
+                if isinstance(item, dict):
+                    fields = [{"name": k, "type": _typename(v)} for k, v in item.items()]
+            elif isinstance(obj, dict):
+                item = next((v[0] for v in obj.values()
+                             if isinstance(v, list) and v), None)
+                if isinstance(item, dict):
+                    fields = [{"name": k, "type": _typename(v)} for k, v in item.items()]
+        else:
+            return [], None, False   # parquet/arrow 不解析（无依赖；§7.4）
+    except OSError:
+        return fields, samples, False
+    return fields, samples, False
+
+
+def _typename(v) -> str:
+    if isinstance(v, bool):
+        return "bool"
+    if isinstance(v, int):
+        return "int"
+    if isinstance(v, float):
+        return "float"
+    if isinstance(v, str):
+        return "string"
+    if isinstance(v, list):
+        return "array<%s>" % (_typename(v[0]) if v else "any")
+    if isinstance(v, dict):
+        return "object"
+    if v is None:
+        return "null"
+    return "any"
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="tlive-dataset-add", description="登记数据集（M11）")
+    add_common_args(p)
+    p.add_argument("--name", required=True)
+    p.add_argument("--role", required=True, choices=ROLES)
+    p.add_argument("--path", required=True, help="数据集路径（文件或目录）")
+    p.add_argument("--format", required=True, choices=FORMATS)
+    p.add_argument("--node", default=os.environ.get("NODE_ID"), help="节点 id（默认 $NODE_ID）")
+    p.add_argument("--storage", default="container-local-disk",
+                   choices=["container-local-disk", "host-disk", "nfs:/share", "object-store"])
+    p.add_argument("--scan-lines", type=int, default=100, help="只读前 N 行推断字段（默认 100）")
+    p.add_argument("--tags", default="")
+    p.add_argument("--meta", default="{}", help="附加 meta JSON")
+    p.add_argument("--no-previewable", action="store_true")
+    p.add_argument("--no-hash", action="store_true", help="大文件跳过 sha256（服务端会标 missing_hash）")
+    args = p.parse_args(argv)
+
+    path = os.path.abspath(args.path)
+    if not os.path.exists(path):
+        return fail("路径不存在：%s" % path)
+    is_dir = os.path.isdir(path)
+
+    file_count, size_bytes = 0, 0
+    if is_dir:
+        for dp, _dn, fn in os.walk(path):
+            for name in fn:
+                try:
+                    size_bytes += os.path.getsize(os.path.join(dp, name))
+                    file_count += 1
+                except OSError:
+                    pass
+    else:
+        size_bytes, file_count = os.path.getsize(path), 1
+
+    fields, num_samples, _ = scan_fields(path, args.format, args.scan_lines)
+    sha = None
+    if not args.no_hash:
+        sha = manifest_sha256_dir(path) if is_dir else sha256_file(path)
+
+    try:
+        meta = json.loads(args.meta)
+        if not isinstance(meta, dict):
+            raise ValueError("--meta 必须是 JSON 对象")
+    except ValueError as exc:
+        return fail("--meta 解析失败：%s" % exc)
+
+    record = {
+        "type": "dataset.register",
+        "record_id": str(uuid.uuid4()),
+        "stream": "dataset",
+        "dataset_id": str(uuid.uuid4()),
+        "name": args.name,
+        "role": args.role,
+        "format": args.format,
+        "path": path,
+        "location": {"node_id": args.node, "storage": args.storage},
+        "file_count": file_count,
+        "size_bytes": size_bytes,
+        "sha256": sha,
+        "num_samples": num_samples,
+        "num_tokens": None,
+        "schema": {"format": args.format, "fields": fields, "sample_scanned": args.scan_lines},
+        "meta": meta,
+        "tags": [t.strip() for t in args.tags.split(",") if t.strip()],
+        "previewable": not args.no_previewable,
+        "extra": {},
+    }
+
+    client = make_client(args)
+
+    def _do() -> int:
+        resp = client.request("POST", "/api/v1/datasets", json_body=record)
+        obj = resp.json() or {}
+        emit(args, {"dataset_id": obj.get("dataset_id", record["dataset_id"]),
+                    "created": obj.get("created", resp.status == 201), "name": args.name,
+                    "role": args.role, "files": file_count,
+                    "size": human_bytes(size_bytes), "sha256": sha,
+                    "fields": [f["name"] for f in fields]},
+             text="%s：%s (%s, %s, %d 字段%s)"
+                  % ("已登记" if obj.get("created", True) else "已存在",
+                     args.name, args.role, human_bytes(size_bytes), len(fields),
+                     "，无哈希" if sha is None else ""))
+        return EXIT_OK
+
+    return run(_do)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,17 @@
+# 真实 `watch -s ptaicmbnu -d 1` 首批输出（含**尾随空格**）
+#
+# 来源：Lead 在 CP0 上按「读满 9 行即 terminate()」的实测原文（repr 形式逐字转写）；
+#       同一输出亦见 `docs/recon/cp0-recon.md` §7.1。
+# 实测：首样本 elapsed=1.345 s，rc=-15（terminate 生效），npu-smi 进程数前后 4→4（无残留）。
+# 列顺序：NpuID(Idx) ChipId(Idx) Pwr(W) Temp(C) AI Core(%) AI Cpu(%) Ctrl Cpu(%)
+#         Memory(%) Memory BW(%) NPU Util(%) AI Cube(%)
+# 注意：**表头只打印一次**；ChipId 恒为 0，不能当卡标识。
+NpuID(Idx)  ChipId(Idx) Pwr(W)      Temp(C)     AI Core(%)  AI Cpu(%)   Ctrl Cpu(%) Memory(%)   Memory BW(%) NPU Util(%)  AI Cube(%)  
+0           0           86.7        44          0           0           3           8           0            0            0           
+1           0           85.0        46          0           0           2           8           0            0            0           
+2           0           87.1        44          0           0           3           8           0            0            0           
+3           0           83.7        43          0           0           3           8           0            0            0           
+4           0           87.9        46          0           0           2           8           0            0            0           
+5           0           86.7        48          0           0           3           8           0            0            0           
+6           0           84.0        46          0           0           3           8           0            0            0           
+7           0           80.2        47          0           0           9           8           0            0            0           
