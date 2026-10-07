@@ -1,0 +1,39 @@
+# --- 密钥与凭据：绝不入库 ---
+secrets/
+certs/
+*.key
+*.pem
+*.crt
+*.token
+*_token
+.htpasswd
+**/.trainlive_token
+
+# --- 生成物 ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+wheelhouse/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+node_modules/
+
+# --- 运行期数据 ---
+*.log
+*.sqlite
+*.db
+data/
+tmp/
+.deploy-state/
+
+# --- 编辑器/系统 ---
+.DS_Store
+.idea/
+.vscode/
+*.swp

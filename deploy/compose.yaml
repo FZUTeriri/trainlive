@@ -1,0 +1,38 @@
+# trainlive-prod — P0 deployment skeleton (nginx ONLY).
+#
+# P0 scope: TLS termination on 172.16.12.75:15001 + static placeholder page + /health.
+# P1 (added later by the Lead, deliberately NOT here): an `api` service
+# (upstream name `trainlive-api:8000`) and a `postgres` service, plus the nginx
+# proxy blocks that are already staged as comments in config/nginx.conf.
+#
+# Port/address note (verified on cpu75 2026-10-08):
+#   * 10.26.15.53 is NOT an address on cpu75 — it is the campus-side 1:1 NAT that
+#     forwards to 172.16.12.75. Binding it fails ("cannot assign requested
+#     address"). Campus clients reach the service at https://10.26.15.53:15001,
+#     while CP0 / in-cluster clients use https://172.16.12.75:15001.
+#   * 15001 was verified free (BIND_OK) and is not published by any other stack.
+#
+# Rollback:  docker compose down          # NEVER `down -v` (no volumes in P0 anyway)
+
+name: trainlive-prod
+
+services:
+  nginx:
+    image: nginx:alpine
+    container_name: trainlive-nginx
+    restart: unless-stopped
+    ports:
+      - "172.16.12.75:15001:443"
+    volumes:
+      - ./config/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs/server.crt:/etc/nginx/tls/server.crt:ro
+      - ./certs/server.key:/etc/nginx/tls/server.key:ro
+      - ./www:/usr/share/nginx/html:ro
+    healthcheck:
+      test: ["CMD", "wget", "--no-check-certificate", "-qO-", "https://127.0.0.1/health"]
+      interval: 15s
+      timeout: 8s
+      retries: 10
+      start_period: 10s
+    mem_limit: 512m
+    cpus: 1

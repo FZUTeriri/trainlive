@@ -1,0 +1,31 @@
+# CSR / certificate extensions for the trainlive-prod server certificate.
+# Signed by the EXISTING internal CA that already signs mlflow-prod's
+# certificate (see scripts/initialize-deployment.sh), so clients that already
+# trust that CA need no new trust installation.
+#
+# All three IPs are required: the *.cpu75.internal names do NOT resolve in this
+# network (verified: `getent hosts trainlive.cpu75.internal` → no result), so
+# browsers are pointed at IPs and the SAN must match them.
+[req]
+distinguished_name = dn
+prompt = no
+req_extensions = req_ext
+
+[dn]
+CN = trainlive.cpu75.internal
+O = Internal ML Platform
+
+[req_ext]
+subjectAltName = @alt_names
+# Apple platforms require TLS server certs issued after 2019-07-01 to carry
+# extendedKeyUsage=serverAuth; mlflow-prod's cert omits it, we do not.
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+
+[alt_names]
+DNS.1 = trainlive.cpu75.internal
+DNS.2 = cpu75
+IP.1 = 172.16.12.75
+IP.2 = 10.26.15.53
+IP.3 = 10.13.13.2

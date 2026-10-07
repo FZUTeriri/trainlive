@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>trainlive · P0 部署占位页</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; padding: 3rem 1.5rem; font: 16px/1.65 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  main { max-width: 46rem; margin: 0 auto; }
+  h1 { font-size: 1.6rem; margin: 0 0 .4rem; }
+  .tag { display: inline-block; padding: .12rem .55rem; border-radius: 999px; font-size: .78rem; font-weight: 600;
+         background: #d1fae5; color: #065f46; vertical-align: middle; }
+  .card { border: 1px solid rgba(128,128,128,.35); border-radius: 12px; padding: 1.1rem 1.3rem; margin: 1.2rem 0; }
+  table { border-collapse: collapse; width: 100%; font-size: .93rem; }
+  th, td { text-align: left; padding: .38rem .5rem; border-bottom: 1px solid rgba(128,128,128,.25); vertical-align: top; }
+  th { font-weight: 600; opacity: .75; width: 9.5rem; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }
+  .muted { opacity: .7; font-size: .88rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>trainlive <span class="tag">P0 · 部署链路已打通</span></h1>
+  <p class="muted">自建训练可视化平台 —— 当前为 P0 阶段：<strong>仅部署 nginx</strong>（TLS 终止 + 静态占位页 + <code>/health</code>）。
+     业务 API 与数据库将在 P1 接入。</p>
+
+  <div class="card">
+    <table>
+      <tr><th>服务</th><td><code>trainlive-nginx</code>（compose 项目 <code>trainlive-prod</code>）</td></tr>
+      <tr><th>监听</th><td><code>172.16.12.75:15001</code> → 容器内 <code>443</code>（HTTPS，HTTP/2）</td></tr>
+      <tr><th>校园网入口</th><td><code>https://10.26.15.53:15001</code>（校园 1:1 NAT 转发，无需报备端口）</td></tr>
+      <tr><th>内网/CP0 入口</th><td><code>https://172.16.12.75:15001</code></td></tr>
+      <tr><th>证书</th><td><code>CN=trainlive.cpu75.internal</code>，由 mlflow 内部 CA 签发，SAN 含 172.16.12.75 / 10.26.15.53 / 10.13.13.2 / cpu75</td></tr>
+      <tr><th>健康检查</th><td><code>GET /health</code> → <code>200 ok</code></td></tr>
+      <tr><th>页面生成时间</th><td>2026-10-08 00:5x CST（P0 部署时写入）</td></tr>
+    </table>
+  </div>
+
+  <div class="card">
+    <strong>下一步（P1）</strong>
+    <ul>
+      <li>加入 <code>trainlive-api:8000</code> 服务与 PostgreSQL，启用 nginx 中已预留的 <code>/api/</code> 与 <code>/</code> 反代段；</li>
+      <li>训练侧（CP0）以零依赖客户端上报指标，硬件通道独立采样；</li>
+      <li>Web UI 总览/run 详情/硬件监控页；归档落到 <code>/share/users/liangzhu/trainlive-archive/</code>。</li>
+    </ul>
+    <p class="muted">当前 <code>/api/</code> 返回 503 —— 这是 P0 的预期行为（API 尚未部署）。</p>
+  </div>
+
+  <p class="muted">浏览器提示证书不受信任时，请导入内部 CA：cpu75 <code>/home/liangzhu/mlflow-prod/certs/ca.crt</code>
+     （与 MLflow 用的是同一张 CA，已导入过则无需重复操作）。</p>
+</main>
+</body>
+</html>
