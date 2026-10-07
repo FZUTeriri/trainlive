@@ -56,7 +56,7 @@ class TestArchiveEndToEnd(unittest.TestCase):
             raise unittest.SkipTest(f"未验证：cpu75 不可达（{out[:120]}）")
         try:
             live.ensure_node_token(cls.node)
-            cls.agent = archive_agent.start_agent(cls.node, target.base())
+            cls.agent = archive_agent.start_agent(cls.node)  # 用内网 IP：cpu75 访问 NAT IP 会 TIMEOUT
         except Exception as e:  # noqa: BLE001
             raise unittest.SkipTest(f"未验证：无法在 cpu75 起归档 agent（{e}）")
 

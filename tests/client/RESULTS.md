@@ -225,9 +225,16 @@ CP0=1791397112.646  local=1791397119.942   local - CP0 = +7.296 s
 （payload `offset_ms` / `action`），用于让"时间轴怪"变成**可解释状态**（UI 黄色角标）。
 但此前客户端只在 `clock.skew_warn` 字段里标记，**从未发出该事件**——CP0 的 7.3 s 偏差正是它要覆盖的场景。
 
-**推论修正**：cp0-recon 在 762 s 真实 run 的 `session.json` 里看到 `events: 2`，怀疑第二条是
-`client.clock_skew`。由于当时客户端尚无该事件，**该猜测不成立**；按当时的代码路径，
-第二条更可能是 3 个死批触发限速后的 `client.buffer_dropped`（建议 Lead 用 UI 的 Q2/Q4 事件列表确认）。
+**推论修正（已由平台侧证据闭环，2026-10-08）**：cp0-recon 在 762 s 真实 run 的 `session.json`
+里看到 `events: 2`，怀疑第二条是 `client.clock_skew`。**该猜测已证伪**——Lead 用 UI 凭据查 run
+`bb0c3e50…` 得 **3 条事件：`checkpoint.saved`(info) + 2× `client.buffer_dropped`(warn,
+`error=invalid_schema`, `reason=http_4xx`)**，**没有** `client.clock_skew`（当时客户端尚未实现该事件）。
+
+因果也对得上：两个被拒批次正是该 run 自己的 `asset.register`（F17 缺 `node_id`）与 `run.finish`
+（旧版缺 `record_id`）——即本文件 §6 修掉的两个真机 bug；平台侧 3 条 vs 客户端本地 `events: 2`
+的差额，与"客户端 `buffer_dropped` 有 **30 s 限速**（同一窗口内多条合并为 1 条、`count` 累计）"
+完全一致（另一条很可能由服务端在拒收时合成，归属服务端侧）。这也反过来验证了限速设计：
+**丢弃不静默、但也不会自我放大成事件风暴**。
 
 **修复**（`runtime.py::_check_clock_skew`，每次 `sync_clock` 后调用）：
 - `|offset| > 5 s` → `severity=warn`；`> 5 min` → `severity=error`（docs/03 §3.8）；
@@ -248,3 +255,35 @@ $ PYTHONPATH=/opt/trainlive/client python3 -m trainlive sidecar --log /tmp/tlske
 [INFO] trainlive 收尾完成（status=finished，WAL 剩余 0 批）
 dead=0  pending=0
 ```
+
+## 9. 一轮完整客户端缺陷清单（收口）
+
+| # | 缺陷 | 发现方式 | 状态 |
+|---|---|---|---|
+| 1 | `run.finish` 缺 `record_id` → 整批 400 | 真机 E2E（Lead） | 已修 + 全类型对拍 |
+| 2 | `asset.register.location` 缺 `node_id`（F17） → 整批 400 | 真机 E2E（cp0-recon 死批 dump） | 已修 + 两端对拍 |
+| 3 | `--no-hw` 时 `sys.snapshot.accelerator.model=null` → 整批 400 | 离线重放（本文件 §5） | 已修（预检拦截） |
+| 4 | `hw.sample.cards=[]`（npu-smi 不可用）→ 整批 400 | 读服务端校验器 | 已修（预检拦截 + 源头不提交） |
+| 5 | CLI 两个子命令 100% 崩溃（argparse dest ↔ Config 字段） | Lead 复现 | 已修 + argparse 全集对拍 |
+| 6 | `__all__` 声明了 `finish/flush/heartbeat` 却未绑定 | verifier 第 1 项 | 已修 + 自检函数 |
+| 7 | `capabilities()` 不带 Bearer → doctor 恒 401 | cp0-recon 复验 | 已修 + 7 方法鉴权对拍 |
+| 8 | **契约要求 P0 的 `client.clock_skew` 事件从未发出** | cp0-recon（session.json 反查事件） | 已修 + 6 项测试 + 真机触发 |
+| 9 | 根挂载 `/` 前缀匹配写成 `"//"` → 本地盘误判 `unknown` | CP0 离线重放 | 已修 |
+| 10 | 断网重放未复用 `client_run_id` → 补发数据分叉成两个 run | CP0 离线重放 | 已修 + 重启复用测试 |
+| 11 | `npu-smi watch` 若常驻会留僵尸进程 | 设计期（契约 F3） | 读满即杀 + `finally` kill；测试断言无残留 |
+| 12 | 4xx 丢弃事件无节流 → 事件风暴自我放大 | CP0 死批复盘 | 30 s 限速 + 真机反向验证（§8.1） |
+
+### 排查手法沉淀（值得复用）
+
+1. **"文档写了、代码没实现"的缺口** → 用真实 run 的状态文件反查期望事件集合：
+   `/var/lib/trainlive/buffer/state/session.json` 的 `events/hw/...` 计数 → 对照 `docs/02` §2.4 的
+   kind 清单逐条对账（本轮的 `client.clock_skew`、上轮的 `buffer_dropped` 都源于此）。
+2. **"整批 400"类问题** → 先看服务端校验器（`server/app/models/records.py`）要什么，
+   再把它**镜像成客户端预检**（`trainlive/preflight.py`）；只修单个字段是治标，
+   预检能让**整类**毒丸记录进不了批。
+3. **两端对拍必须常驻**：`tests/client/test_server_validator_crosscheck.py` 直接用**服务端真实
+   校验器**跑客户端 builder（9/9 通过 + 毒丸一致判拒）。任何一侧改字段都会立刻红。
+4. **离线重放是最划算的真机验证**：先在不可达地址跑出 WAL，再回放真实服务端——
+   覆盖全记录类型、全状态机，几分钟出结论，且不占训练资源。
+5. **"本地计数 ≠ 平台条数"要能解释**：客户端有聚合/限速（`buffer_dropped` 30 s、
+   `parse_miss` 每类 ≤5 条样本），服务端也会合成事件；对不上时先查这两处，再怀疑丢数据。
