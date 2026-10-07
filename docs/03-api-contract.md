@@ -183,5 +183,6 @@ app.include_router(pages.router)
 3. 只有 Lead 能改本文件。**禁止**实现方"先改代码再补文档"。
 
 ## 修订记录
-- `v1.1` 2026-10-08 Lead：CP0 补测后修订。**F3 由"两层"改为"三级通道"**（`-t usages` 无法一次出全卡，改用 `npu-smi info watch -s ptaicmbnu` 取全卡利用率，且 watch 必须读满即杀）；新增 **F13**（checkpoint 归档完成判据：`latest_checkpointed_iteration.txt` ≥ N 且 `.metadata` + 128 分片齐全，**只看目录存在是错的**）、**F14**（val loss 由 `val_interval: 0` 关闭，格式为 `%.6E` 大写 E，UI 须显示"未启用验证"）、**F15**（CP0→cpu75 ssh 不通、4 个 pip 源全不可达 → 只能 HTTPS + 严格零依赖）、**F16**（iteration 行 30/30 全来自 Rank0）。
+- `v1.2` 2026-10-08 Lead：追认实现期追加的 8 个端点（含 `/admin/*`，全部要求 admin token；已 review `GET /admin/db` 仅返回大小/版本/行数、不含凭据）；澄清 `docs/02` §8.4 的"原始 30 天"**以 §6 的 90 天为准**；契约一致性比对结果：端点/store 签名**缺失 0**（verifier 独立出具）。
+ 2026-10-08 Lead：CP0 补测后修订。**F3 由"两层"改为"三级通道"**（`-t usages` 无法一次出全卡，改用 `npu-smi info watch -s ptaicmbnu` 取全卡利用率，且 watch 必须读满即杀）；新增 **F13**（checkpoint 归档完成判据：`latest_checkpointed_iteration.txt` ≥ N 且 `.metadata` + 128 分片齐全，**只看目录存在是错的**）、**F14**（val loss 由 `val_interval: 0` 关闭，格式为 `%.6E` 大写 E，UI 须显示"未启用验证"）、**F15**（CP0→cpu75 ssh 不通、4 个 pip 源全不可达 → 只能 HTTPS + 严格零依赖）、**F16**（iteration 行 30/30 全来自 Rank0）。
 - `v1.0` 2026-10-08 Lead：首次冻结（含 F1–F12 实机修正、store.py 接口、页面路由映射、保留策略）。
