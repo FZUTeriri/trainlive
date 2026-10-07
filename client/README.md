@@ -181,7 +181,8 @@ python3 -m trainlive sidecar --help
 
 - **证书**：必须给 `--ca-bundle`（Python 不读系统信任库，`requests` 的 certifi 坑同理）。
 - **时钟**：客户端会向 `/time` 校正 offset 并在心跳里上报；时间戳始终带时区 + `*_unix_ms`。
-  节点与 cpu75 有偏差时 `doctor` 会报 `time_sync_skew`（见 §6 的运维建议）。
+  偏差 > 5 s 会发 P0 事件 `client.clock_skew`（UI 据此打角标，客户端**不改节点时间**），
+  `doctor` 也会报 `time_sync_skew`（见 §6 的运维建议）。
 - **缓冲目录**：必须在**本地盘**，不要放 NFS（`/home` 是 NFS）；`/dev/shm` 只有 64 MB 也不能放。
 - **hw.lock**：同一节点同时跑两个 sidecar 时，后起的不会采集 NPU（会告警），这是预期行为。
 
@@ -189,7 +190,7 @@ python3 -m trainlive sidecar --help
 
 ```bash
 # 只依赖 pytest（开发机）；客户端本身零依赖
-python3 -m pytest tests/client -q                    # 190 项
+python3 -m pytest tests/client -q                    # 196 项
 python3 -m pytest tests/client/test_fault_injection.py -q -s   # 5 类故障注入 + p99 数字
 python3 -m pytest tests/client/test_server_validator_crosscheck.py -q  # 与服务端校验器两端对拍
 ```
@@ -209,6 +210,7 @@ python3 -m pytest tests/client/test_server_validator_crosscheck.py -q  # 与服�
 | F7/F14 val 降级与真实格式 | `parser.py`（`** validation after iteration N ** \| validation steps: S \| validation loss: X \|`，`.6E` 大写 E） |
 | F8 结束判定 | `runtime.py::finish_conditions` |
 | F13 checkpoint 完成判据 | `assets.py::checkpoint_ready`（tracker ≥ N + `.metadata` + 分片齐全；**不看 `_SUCCESS`**） |
+| F9 时钟 | `transport.sync_clock`（三点 EWMA）+ `runtime._check_clock_skew`（`client.clock_skew` P0 事件） |
 | F15 零依赖 | `selfcheck.py` + `tests/client/test_zero_dependency.py` |
 | F16 只有 Rank0 上报指标 | `__init__.py::init(rank_gate="auto")` |
 | F17 `location` 结构化且含 `node_id` | `assets.py::classify_storage` |

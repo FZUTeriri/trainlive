@@ -411,6 +411,10 @@ def validate_envelope(payload: Any, *, max_records: int = 1000) -> tuple[dict, l
     return payload, accepted, rejected
 
 
+# 服务端采纳 offset 的上限：超过就不校正（避免把曲线拉飞），但**原始上报值仍会持久化**
+CLOCK_OFFSET_LIMIT_MS = 600_000
+
+
 def corrected_ts_ms(record: dict, clock: dict | None) -> int:
     """docs/02 §2.11：`ts_ms = ts_unix_ms + clock.offset_ms`（服务端权威绘图时间）。"""
     raw = int(record["ts_unix_ms"])
@@ -419,7 +423,7 @@ def corrected_ts_ms(record: dict, clock: dict | None) -> int:
     offset = clock.get("offset_ms")
     if not isinstance(offset, (int, float)) or isinstance(offset, bool):
         return raw
-    if abs(offset) > 600_000:  # 明显异常（>10 min）不采纳，避免把曲线拉飞
+    if abs(offset) > CLOCK_OFFSET_LIMIT_MS:  # 明显异常（>10 min）不采纳
         return raw
     return int(round(raw + float(offset)))
 

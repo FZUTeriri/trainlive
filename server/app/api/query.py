@@ -201,6 +201,21 @@ def get_node_hw(node_id: str, run_id: str | None = None, cards: str | None = Non
     return payload
 
 
+# --------------------------------------------------------------------------- 追加：时钟 provenance
+@router.get("/runs/{run_id}/clock")
+def get_run_clock(run_id: str, limit: int = 100, history: bool = False) -> dict:
+    """该 run 的时钟校正信息（migrations/006）。
+
+    - 概览：最新 / 最小 / 最大 / 平均 offset、rtt、`skew_warn`、是否有被忽略的 offset；
+    - `history=true` 时附按批次的明细（二期多节点时间对齐用）。
+    """
+    summary = Q.run_clock_summary(run_id)
+    payload: dict = {"run_id": run_id, "clock": summary}
+    if history:
+        payload["batches"] = Q.list_batch_clocks(run_id, limit=limit)
+    return payload
+
+
 # --------------------------------------------------------------------------- Q15
 @router.get("/stats")
 def get_stats(window: str = "24h") -> dict:

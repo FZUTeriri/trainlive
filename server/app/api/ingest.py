@@ -251,7 +251,7 @@ def _apply_and_respond(*, run_id: str, envelope: dict, accepted: list[dict],
             cur, batch_id=batch_id, run_id=run_id, session_id=envelope["session_id"],
             node_id=node["node_id"], stream=envelope["stream"],
             seq_lo=int(envelope["seq_lo"]), seq_hi=int(envelope["seq_hi"]),
-            is_replay=is_replay, received_at_ms=R.now_ms(),
+            is_replay=is_replay, received_at_ms=R.now_ms(), clock=clock,
         ):
             existing = Q.existing_batch(cur, batch_id)
             conn.rollback()

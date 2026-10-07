@@ -333,3 +333,73 @@ def test_client_run_id_is_reused_across_restarts(tmp_cfg):
     # 同一个 buffer 目录重新起一个 Runtime（模拟进程重启/断网恢复）
     rt2 = Runtime(cfg, role="sidecar")
     assert rt2.client_run_id == first, "重启后必须复用 client_run_id（否则补发进另一个 run）"
+
+
+# ---------------------------------------------------------------------------
+# client.clock_skew（docs/02 §2.4/§2.11 契约要求；CP0 实测慢 7.3 s）
+# ---------------------------------------------------------------------------
+
+def _rt_with_offset(tmp_cfg, offset_ms):
+    from trainlive.runtime import Runtime
+    cfg = tmp_cfg(server="http://127.0.0.1:1", hw_enabled=False)
+    rt = Runtime(cfg, role="sidecar")
+    rt.transport.clock = {
+        "offset_ms": offset_ms, "rtt_ms": 20.0,
+        "synced_at_unix_ms": int(time.time() * 1000),
+        "skew_warn": bool(offset_ms is not None and abs(offset_ms) > 5000),
+    }
+    return rt
+
+
+def test_clock_skew_event_emitted_over_threshold(tmp_cfg):
+    rt = _rt_with_offset(tmp_cfg, 7288.0)          # CP0 实测值
+    ev = rt._check_clock_skew()
+    assert ev is not None, "|offset| > 5s 必须发 client.clock_skew"
+    assert ev["kind"] == "client.clock_skew" and ev["severity"] == "warn"
+    assert ev["payload"]["offset_ms"] == 7288.0
+    assert ev["payload"]["action"] == "reported_only"     # 客户端不改节点时间
+    assert ev["payload"]["node_clock"] == "behind"
+    assert rt.pipeline.queues[0].qsize() >= 1             # 进 P0 队列（不可丢）
+
+
+def test_clock_skew_not_emitted_below_threshold(tmp_cfg):
+    rt = _rt_with_offset(tmp_cfg, 120.0)
+    assert rt._check_clock_skew() is None
+    assert rt.pipeline.queues[0].qsize() == 0
+
+
+def test_clock_skew_severity_error_over_5min(tmp_cfg):
+    rt = _rt_with_offset(tmp_cfg, 400000.0)
+    ev = rt._check_clock_skew()
+    assert ev is not None and ev["severity"] == "error"
+
+
+def test_clock_skew_deduped_until_offset_changes(tmp_cfg):
+    rt = _rt_with_offset(tmp_cfg, 7288.0)
+    assert rt._check_clock_skew() is not None
+    assert rt._check_clock_skew() is None, "偏移没变化不应重复刷事件"
+    rt.transport.clock["offset_ms"] = 9500.0               # 明显变化 → 再报一次
+    assert rt._check_clock_skew() is not None
+
+
+def test_clock_skew_ignored_when_offset_unknown(tmp_cfg):
+    rt = _rt_with_offset(tmp_cfg, None)
+    assert rt._check_clock_skew() is None
+
+
+def test_clock_skew_reaches_server_end_to_end(tmp_cfg, mock_server):
+    """端到端：偏移超阈值时事件真的落到服务端（P0，不被丢弃）。"""
+    srv = mock_server()
+    from trainlive.runtime import Runtime
+    run = _init_direct(tmp_cfg(server=srv.url))
+    try:
+        run._rt.transport.clock = {"offset_ms": 7300.0, "rtt_ms": 18.0,
+                                   "synced_at_unix_ms": int(time.time() * 1000),
+                                   "skew_warn": True}
+        assert run._rt._check_clock_skew() is not None
+        assert _wait(lambda: [r for r in srv.all_records()
+                              if r.get("kind") == "client.clock_skew"], 8.0)
+        ev = [r for r in srv.all_records() if r.get("kind") == "client.clock_skew"][0]
+        assert ev["severity"] == "warn" and ev["payload"]["offset_ms"] == 7300.0
+    finally:
+        run.finish("finished")

@@ -182,6 +182,9 @@ class Runtime:
         self._state_dirty = False
         self._drop_event_count = 0
         self._last_drop_event_ts = 0.0
+        # client.clock_skew（docs/02 §2.4/§2.11）：P0 事件，|offset| > 5s 时上报
+        self._skew_reported_offset: Optional[float] = None
+        self._skew_reported_at: float = 0.0
 
     # ------------------------------------------------------------------
     # 状态持久化（<buffer_dir>/state/session.json）
@@ -369,6 +372,7 @@ class Runtime:
                     self.transport.sync_clock()
                 except Exception:
                     pass
+                self._check_clock_skew()
             if now - last_snap > self.cfg.sys_snapshot_interval_s:
                 last_snap = now
                 self._submit_snapshot()
@@ -721,6 +725,54 @@ class Runtime:
                     self.counters.inc("batches_replayed_total")
             return resp, True
         return resp, False
+
+    SKEW_WARN_MS = 5000.0          # docs/02 §2.4：|offset| > 5 s ⇒ client.clock_skew(warn)
+    SKEW_ERROR_MS = 300000.0       # docs/03 §3.8：> 5 min ⇒ severity=error
+    SKEW_REREPORT_MS = 2000.0      # 偏移变化超过该值才重复上报
+    SKEW_REREPORT_S = 6 * 3600.0   # 或每 6 小时提醒一次
+
+    def _check_clock_skew(self) -> Optional[dict]:
+        """时钟偏移超阈值 → 发 P0 事件 `client.clock_skew`（docs/02 §2.4/§2.11）。
+
+        为什么必须有：CP0 实测比 cpu75 慢 **7.3 s**（容器无 CAP_SYS_TIME、无 chrony，
+        改不了钟）。契约要求把"时间轴怪"变成**可解释状态**（UI 黄色角标），
+        而不是让人怀疑数据造假；客户端只报告事实 + 已上报的 offset，**不改节点时间**。
+        """
+        try:
+            clock = dict(self.transport.clock or {})
+            off = clock.get("offset_ms")
+            if not isinstance(off, (int, float)):
+                return None
+            off = float(off)
+            if abs(off) <= self.SKEW_WARN_MS:
+                return None
+            now = time.monotonic()
+            prev = self._skew_reported_offset
+            if prev is not None and abs(off - prev) <= self.SKEW_REREPORT_MS and \
+                    (now - self._skew_reported_at) < self.SKEW_REREPORT_S:
+                return None                      # 去重：偏移没明显变化就不刷事件
+            severity = "error" if abs(off) > self.SKEW_ERROR_MS else "warn"
+            self._skew_reported_offset = off
+            self._skew_reported_at = now
+            ev = R.event(
+                seq=self.pipeline.next_seq("events"), kind="client.clock_skew",
+                severity=severity,
+                payload={"offset_ms": round(off, 3),
+                         "action": "reported_only",
+                         "rtt_ms": clock.get("rtt_ms"),
+                         "threshold_ms": self.SKEW_WARN_MS,
+                         "node_clock": "ahead" if off < 0 else "behind",
+                         "note": "节点时钟与服务器存在固定偏置；数据用 offset 校正，"
+                                 "客户端不修改节点时间（容器无 CAP_SYS_TIME）"},
+                message="节点时钟与服务器相差 %.1f s（>%.0f s 阈值），已如实上报 offset"
+                        % (off / 1000.0, self.SKEW_WARN_MS / 1000.0))
+            self.pipeline.submit(ev, P0)
+            self.logger.warn("时钟偏移 %.1f s 超阈值，已上报 client.clock_skew（%s）"
+                             % (off / 1000.0, severity))
+            return ev
+        except Exception as exc:                              # noqa: BLE001
+            self.logger.debug("时钟偏移检查失败（已忽略）: %s" % type(exc).__name__)
+            return None
 
     def hw_interval_effective(self) -> float:
         """生效的 T1 间隔 = max(用户配置, 服务端 hint, 自测建议)。

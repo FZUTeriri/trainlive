@@ -545,18 +545,118 @@ def bump_expected_missing(cur, run_id: str, stream: str, delta: int) -> None:
 # ===========================================================================
 def begin_batch(cur, *, batch_id: str, run_id: str | None, session_id: str, node_id: str,
                 stream: str, seq_lo: int, seq_hi: int, is_replay: bool,
-                received_at_ms: int) -> bool:
-    """插入批次台账；已存在返回 False（= 幂等重放，不重复落库）。"""
+                received_at_ms: int, clock: dict | None = None) -> bool:
+    """插入批次台账；已存在返回 False（= 幂等重放，不重复落库）。
+
+    **同时持久化客户端的时钟校正信息**（migrations/006）：批次被接受后信封就丢了，
+    偏移量事后无法重建；多节点时间对齐必须依赖这里的 provenance。
+    `clock_offset_applied` 区分"报了什么"与"用了什么"（|offset| > 600 s 时服务端不采纳）。
+    """
+    from ..models.records import CLOCK_OFFSET_LIMIT_MS
+
+    clock = clock or {}
+    offset = clock.get("offset_ms")
+    offset = float(offset) if isinstance(offset, (int, float)) and not isinstance(offset, bool) else None
+    rtt = clock.get("rtt_ms")
+    rtt = float(rtt) if isinstance(rtt, (int, float)) and not isinstance(rtt, bool) else None
+    synced = clock.get("synced_at_unix_ms")
+    synced = int(synced) if isinstance(synced, int) and not isinstance(synced, bool) else None
+    skew = clock.get("skew_warn")
+    skew = bool(skew) if isinstance(skew, bool) else None
+    applied = (offset is not None and abs(offset) <= CLOCK_OFFSET_LIMIT_MS)
+
     row = cur.execute(
         """INSERT INTO ingest_batches (batch_id, run_id, session_id, node_id, stream,
-                                       seq_lo, seq_hi, is_replay, received_at_ms, state)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'applied')
+                                       seq_lo, seq_hi, is_replay, received_at_ms, state,
+                                       clock_offset_ms, clock_rtt_ms, clock_skew_warn,
+                                       clock_synced_at_ms, clock_offset_applied)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'applied',%s,%s,%s,%s,%s)
            ON CONFLICT (batch_id) DO NOTHING
            RETURNING batch_id""",
         (batch_id, run_id, session_id, node_id, stream, seq_lo, seq_hi,
-         bool(is_replay), received_at_ms),
+         bool(is_replay), received_at_ms, offset, rtt, skew, synced, applied),
     ).fetchone()
     return row is not None
+
+
+def run_clock_summary(run_id: str, *, cur=None) -> dict | None:
+    """该 run 的时钟校正概览（多节点对齐时先看这个）。没有记录 → None。"""
+    with _use(cur) as c:
+        row = c.execute(
+            """SELECT count(*) AS batches,
+                      count(clock_offset_ms) AS reported,
+                      min(clock_offset_ms) AS offset_min_ms,
+                      max(clock_offset_ms) AS offset_max_ms,
+                      avg(clock_offset_ms) AS offset_avg_ms,
+                      max(clock_rtt_ms) AS rtt_max_ms,
+                      avg(clock_rtt_ms) AS rtt_avg_ms,
+                      bool_or(clock_skew_warn) AS any_skew_warn,
+                      bool_or(NOT COALESCE(clock_offset_applied, TRUE)) AS any_offset_ignored,
+                      max(received_at_ms) AS last_received_ms
+               FROM ingest_batches WHERE run_id = %s""",
+            (run_id,),
+        ).fetchone()
+        latest = c.execute(
+            """SELECT clock_offset_ms, clock_rtt_ms, clock_skew_warn, clock_synced_at_ms,
+                      clock_offset_applied, received_at_ms
+               FROM ingest_batches
+               WHERE run_id = %s AND clock_offset_ms IS NOT NULL
+               ORDER BY received_at_ms DESC LIMIT 1""",
+            (run_id,),
+        ).fetchone()
+    if not row or not row["batches"]:
+        return None
+    if not row["reported"]:
+        return {"batches": int(row["batches"]), "reported_batches": 0,
+                "offset_ms": None, "note": "该 run 的批次未上报 clock 字段（客户端版本较旧）"}
+    return {
+        "batches": int(row["batches"]),
+        "reported_batches": int(row["reported"]),
+        "offset_ms": round(float(latest["clock_offset_ms"]), 3),
+        "offset_min_ms": round(float(row["offset_min_ms"]), 3),
+        "offset_max_ms": round(float(row["offset_max_ms"]), 3),
+        "offset_avg_ms": round(float(row["offset_avg_ms"]), 3),
+        "rtt_ms": (round(float(latest["clock_rtt_ms"]), 3)
+                   if latest["clock_rtt_ms"] is not None else None),
+        "rtt_max_ms": (round(float(row["rtt_max_ms"]), 3)
+                       if row["rtt_max_ms"] is not None else None),
+        "skew_warn": bool(latest["clock_skew_warn"]) if latest["clock_skew_warn"] is not None else None,
+        "any_skew_warn": bool(row["any_skew_warn"]),
+        "offset_applied": (bool(latest["clock_offset_applied"])
+                           if latest["clock_offset_applied"] is not None else None),
+        "any_offset_ignored": bool(row["any_offset_ignored"]),
+        "synced_at_unix_ms": latest["clock_synced_at_ms"],
+        "reported_at_unix_ms": int(latest["received_at_ms"]),
+        "note": "行级时间戳已按 offset 校正（ts_ms = raw_ts_ms + offset_ms）；"
+                "|offset| > 600 s 时不采纳并记 offset_applied=false",
+    }
+
+
+def list_batch_clocks(run_id: str, *, limit: int = 100, cur=None) -> list[dict]:
+    """按批次列出时钟上报（二期多节点对齐/追溯用）。"""
+    limit = max(1, min(int(limit or 100), 1000))
+    with _use(cur) as c:
+        rows = c.execute(
+            """SELECT batch_id, node_id, session_id, stream, received_at_ms,
+                      clock_offset_ms, clock_rtt_ms, clock_skew_warn,
+                      clock_synced_at_ms, clock_offset_applied, n_applied, n_rejected
+               FROM ingest_batches
+               WHERE run_id = %s
+               ORDER BY received_at_ms DESC LIMIT %s""",
+            (run_id, limit),
+        ).fetchall()
+    return [{
+        "batch_id": r["batch_id"], "node_id": r["node_id"], "session_id": r["session_id"],
+        "stream": r["stream"], "received_at_unix_ms": int(r["received_at_ms"]),
+        "offset_ms": (round(float(r["clock_offset_ms"]), 3)
+                      if r["clock_offset_ms"] is not None else None),
+        "rtt_ms": (round(float(r["clock_rtt_ms"]), 3)
+                   if r["clock_rtt_ms"] is not None else None),
+        "skew_warn": r["clock_skew_warn"],
+        "synced_at_unix_ms": r["clock_synced_at_ms"],
+        "offset_applied": r["clock_offset_applied"],
+        "n_applied": r["n_applied"], "n_rejected": r["n_rejected"],
+    } for r in rows]
 
 
 def existing_batch(cur, batch_id: str) -> dict | None:
@@ -1124,6 +1224,7 @@ def get_run(run_id: str) -> dict | None:
         asset_summary = _asset_summary(run_id, cur=cur)
         dataset_refs = _dataset_refs(run_id, row.get("config") or {}, cur=cur)
         eta_s = _eta_s(run_id, row, cur=cur)
+        clock = run_clock_summary(run_id, cur=cur)
     now = R.now_ms()
     brief = _run_brief(row, now=now)
     brief.update({
@@ -1137,6 +1238,8 @@ def get_run(run_id: str) -> dict | None:
         "asset_summary": asset_summary,
         "dataset_refs": dataset_refs,
         "eta_s": _as_float(eta_s, 0.0),   # 模板 `| fmt_duration` 要求非 null
+        # 时钟 provenance（migrations/006）：多节点时间对齐的前置信息
+        "clock": clock,
         "finish_count": row.get("finish_count", 0),
     })
     # 详情页与列表页同口径（Q13 的 avg_util_pct 实现）

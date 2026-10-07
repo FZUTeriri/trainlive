@@ -403,3 +403,46 @@ VALUES ('<run_id>', 'cp0', 1, extract(epoch from now())*1000,
 实测细节：`expected_missing == {}`（无缺口）、`latest_hw.card_count == 8`、资产与数据集条目都落库可查。
 > 过程中唯一一次"红灯"是我自己的用例把首批 `seq_lo` 写成 2 —— 服务端**正确地**报了 1 条缺口；
 > 说明缺口检测在真实客户端数据上同样有效（改成每流从 1 开始后归零）。
+
+---
+
+## 17. 时钟校正信息的持久化（migrations/006，**134 passed**）
+
+**结论（回答 Lead 的确认）**：此前 **没有**持久化 `clock.*` —— 只存了"校正后/原始"两个时间戳，
+`rtt_ms`/`skew_warn` 与"报了什么 vs 用了什么"都随信封一起丢了。已补：
+
+| 层 | 存了什么 | 可读接口 |
+|---|---|---|
+| 批次级（新增 5 列） | `ingest_batches.clock_offset_ms` / `clock_rtt_ms` / `clock_skew_warn` / `clock_synced_at_ms` / **`clock_offset_applied`** | `GET /api/v1/runs/{id}` 的 `clock` 段；`GET /api/v1/runs/{id}/clock?history=true` 的 `batches[]` |
+| 行级（已有） | `ts_ms`（已校正）与 `raw_ts_ms`（原始）→ `offset = ts_ms - raw_ts_ms` 可逐行反推 | Q3/Q4/Q5 的 `ts_unix_ms` 与库内 `raw_ts_ms` |
+
+语义：`clock_offset_applied=false` 表示上报的 `|offset| > 600 s`（`CLOCK_OFFSET_LIMIT_MS`）
+**未被采纳**（时间戳不校正），但**原始上报值仍然留档** —— 便于区分"数据问题"与"时钟问题"。
+`capabilities.features` 新增 `clock.provenance`；`store.get_run_clock()` 已追加（web-ui 可直接用）。
+
+**实测样本**（注入 cp0-recon 实测值：固定慢 7288 ms、rtt 20 ms、skew_warn）：
+
+```json
+GET /api/v1/runs/{id}  →  "clock": {
+  "batches": 1, "reported_batches": 1,
+  "offset_ms": 7288.0, "offset_min_ms": 7288.0, "offset_max_ms": 7288.0, "offset_avg_ms": 7288.0,
+  "rtt_ms": 20.0, "rtt_max_ms": 20.0,
+  "skew_warn": true, "any_skew_warn": true,
+  "offset_applied": true, "any_offset_ignored": false,
+  "synced_at_unix_ms": 1791397463214, "reported_at_unix_ms": 1791397463215,
+  "note": "行级时间戳已按 offset 校正（ts_ms = raw_ts_ms + offset_ms）；|offset| > 600 s 时不采纳并记 offset_applied=false"
+}
+
+GET /api/v1/runs/{id}/clock?history=true  →  "batches": [{
+  "batch_id": "d8914fa0-…", "node_id": "cp0-f11bb6", "session_id": "s-1", "stream": "train",
+  "offset_ms": 7288.0, "rtt_ms": 20.0, "skew_warn": true, "offset_applied": true,
+  "n_applied": 1, "n_rejected": 0, "received_at_unix_ms": 1791397463215 }]
+```
+
+**用例**（`tests/server/test_clock_provenance.py`，7 个）：5 个字段逐列落库断言、行级 `ts_ms - raw_ts_ms`
+反推等于上报值（实测 7288）、Q2 概览、`/clock?history=true` 明细、**老客户端不带 clock 时形状稳定**
+（`offset_ms=null` + 说明文字，不伪造 0）、异常 offset 留档但不采纳、
+多节点（0 ms 与 7288 ms）各自独立不互相污染。
+
+> **二期"多节点时间对齐"前置条件已就绪**：历史数据里能查到每个 run 每个批次的 offset/rtt/是否采纳，
+> 且行级时间戳可反推原始值，因此校正策略可以事后回溯验证，不需要重放数据。

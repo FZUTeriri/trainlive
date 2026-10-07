@@ -58,6 +58,7 @@ def capabilities(node: dict = Depends(require_node)) -> dict:
             "files.preview", "incremental", "archive.push-upload", "archive.lease",
             "archive.lease_endpoint", "archive.link_to", "archive.probe",
             "hw.rollup_1m", "decimation.minmax", "decimation.lttb",
+            "clock.provenance",
         ],
         "limits": {
             "max_batch_records": settings.max_batch_records(),

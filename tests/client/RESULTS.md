@@ -9,7 +9,7 @@ $ python3 -m pytest trainlive/tests/client -q -s
 ........................................................................ [ 38%]
 ........................................................................ [ 77%]
 .........................................                                [100%]
-190 passed in 114.70s (0:01:54)
+196 passed in 115.17s (0:01:55)
 ```
 
 覆盖范围：
@@ -194,7 +194,7 @@ WAL 状态变更（`WAL enqueue/lease/ack/nack/bury`）、T1/T2/T3 耗时与缓�
 （镜像 nginx：`/api/v1/*` 需 Bearer、`/api/v1/time` 豁免）；断言 7 个会发 HTTP 的公开方法全部带
 `Bearer`；`Transport` 公开方法清单对拍（新增方法漏测会红）；无 token 时不伪造头；
 CLI 级 doctor 对"要求 Bearer"的服务端 `capabilities` OK 且 FAIL=0。
-`pytest tests/client` → **190 passed**（185 + 5）。
+`pytest tests/client` → **196 passed**（185 + 5 鉴权 + 6 时钟事件）。
 
 ## 8. 时钟偏移 7.3 s：实测数据与处理决定（**不是缺陷，是有意取舍**）
 
@@ -218,3 +218,33 @@ CP0=1791397112.646  local=1791397119.942   local - CP0 = +7.296 s
 3. **节点侧校时是正解但属运维范畴**：客户端只通过 `doctor` 的 `time_sync_skew` 报事实 + 建议
    （见 `client/README.md` §6），**不自动改节点时间**（Pod 内、且不改他人环境）。
 4. `time_sync_skew` 这个 WARN 项按"事实与建议分开"保留。
+
+### 8.1 契约要求的 `client.clock_skew` 事件（cp0-recon 证据发现的缺口，已补）
+
+**缺口**：`docs/02` §2.4 / §2.11 / §3.5 要求 `|offset| > 5000 ms` 时发 **P0 事件 `client.clock_skew`**
+（payload `offset_ms` / `action`），用于让"时间轴怪"变成**可解释状态**（UI 黄色角标）。
+但此前客户端只在 `clock.skew_warn` 字段里标记，**从未发出该事件**——CP0 的 7.3 s 偏差正是它要覆盖的场景。
+
+**推论修正**：cp0-recon 在 762 s 真实 run 的 `session.json` 里看到 `events: 2`，怀疑第二条是
+`client.clock_skew`。由于当时客户端尚无该事件，**该猜测不成立**；按当时的代码路径，
+第二条更可能是 3 个死批触发限速后的 `client.buffer_dropped`（建议 Lead 用 UI 的 Q2/Q4 事件列表确认）。
+
+**修复**（`runtime.py::_check_clock_skew`，每次 `sync_clock` 后调用）：
+- `|offset| > 5 s` → `severity=warn`；`> 5 min` → `severity=error`（docs/03 §3.8）；
+- **去重**：偏移变化 ≤2 s 且距上次上报 <6 h 时不重复刷事件；
+- payload：`offset_ms` / `action="reported_only"` / `rtt_ms` / `threshold_ms` / `node_clock`(behind|ahead) / `note`；
+- 走 **P0 队列**（不可丢），客户端**不修改节点时间**（容器无 `CAP_SYS_TIME`）。
+
+**新增测试 6 项**（`test_import_api.py`）：超阈值发 warn / 低于阈值不发 / >5 min 发 error /
+去重直到偏移变化 / offset 未知时不发 / **端到端落到服务端**。`pytest tests/client` → **196 passed**。
+
+**CP0 真机验证（真实服务端 `https://172.16.12.75:15001`，2026-10-08 18:24 +08）**：
+
+```
+$ PYTHONPATH=/opt/trainlive/client python3 -m trainlive sidecar --log /tmp/tlskew/train.log \
+    --node cp0 --server https://172.16.12.75:15001 --no-hw --max-seconds 6 --log-level info
+[INFO] run 注册成功：run_id=390dc103-3d66-4219-bea8-90b6635ae7de created=True
+[WARN] 时钟偏移 7.3 s 超阈值，已上报 client.clock_skew（warn）
+[INFO] trainlive 收尾完成（status=finished，WAL 剩余 0 批）
+dead=0  pending=0
+```

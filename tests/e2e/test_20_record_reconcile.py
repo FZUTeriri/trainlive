@@ -132,23 +132,33 @@ class TestRecordTypeReconcile(unittest.TestCase):
                                         f"{rtype} 未被 applied: {body}")
         procs.dump_json("item20-reconcile.json", results)
 
-    def test_dataset_builder_should_require_sha256(self):
-        """发现（🟡）：客户端 `dataset_register()` 的 `sha256` 默认 None，但服务端/文档都要求必填
-        （docs/02 §2.8 表格 `sha256` ✔；服务端 `_req(rec,"sha256",str)`）。
-        调用方省参就能造出一个必被 400 拒的记录 —— 建议 builder 直接要求该参数或自动计算。
+    def test_poison_record_is_blocked_by_preflight(self):
+        """必死记录不得被发出：**builder 允许漏 sha256，但 preflight 必须拦下**。
+
+        发现（🟡 低，已缓解）：客户端 `dataset_register()` 的 `sha256` 默认 None，
+        而服务端（docs/02 §2.8 标 ✔）必拒 → builder 层仍能造出必死记录。
+        但 client-pkg 新增的 `trainlive.preflight` 在写 WAL 前会拦下它：
+        实测 `preflight.check(rec)` → `(False, 'missing_field: sha256')`。
+        因此本用例断言的是**不变量**：要么 builder 补全，要么 preflight 拦住。
         """
         import trainlive.records as R
+        import trainlive.preflight as P
         rec = R.dataset_register(seq=1, dataset_id=None, name="x", role="train", fmt="jsonl",
                                  path="/e2e/x.jsonl",
                                  location={"storage": "local", "node_id": self.node})
-        procs.dump_json("item20-dataset-builder.json", rec)
         v = rec.get("sha256")
-        # 注意：builder 会**带上 key 但值为 None**，服务端 `_req` 把 None 视为缺失 → 400。
-        self.assertIsInstance(v, str,
-                              f"客户端 dataset_register() 的 sha256={v!r}（None/非字符串）→ "
-                              "服务端必拒（docs/02 §2.8 标 ✔ 必填）；"
-                              "builder 应要求该参数或按 §2.7 规则自动计算清单哈希")
-        self.assertRegex(v, r"^[0-9a-f]{64}$")
+        try:
+            ok, reason = P.check(rec)
+        except Exception as e:  # noqa: BLE001
+            ok, reason = None, f"{type(e).__name__}: {e}"
+        procs.dump_json("item20-dataset-builder.json",
+                        {"sha256": v, "preflight_ok": ok, "preflight_reason": reason})
+        if isinstance(v, str) and len(v) == 64:
+            self.assertRegex(v, r"^[0-9a-f]{64}$")
+            return
+        self.assertFalse(ok, "builder 未补 sha256 且 preflight 放行 → 必死记录会进入 WAL（会 400 入 dead/）")
+        self.assertIn("sha256", str(reason),
+                      f"preflight 拒绝原因应指明 sha256，实际: {reason!r}")
 
     def test_run_register_accepted(self):
         import trainlive.records as R

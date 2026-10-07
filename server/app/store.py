@@ -132,3 +132,11 @@ def retention_policy() -> dict:
 
 def get_node(node_id: str) -> dict | None:
     return Q.get_node(node_id)
+
+
+def get_run_clock(run_id: str, *, limit: int = 100, history: bool = False) -> dict:
+    """时钟校正 provenance（追加；多节点时间对齐的前置信息）。"""
+    payload: dict = {"run_id": run_id, "clock": Q.run_clock_summary(run_id)}
+    if history:
+        payload["batches"] = Q.list_batch_clocks(run_id, limit=limit)
+    return payload
