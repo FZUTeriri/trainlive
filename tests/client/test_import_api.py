@@ -65,7 +65,10 @@ def test_import_mode_api_roundtrip(tmp_cfg, mock_server, tmp_path):
         assert run.log_event("note", step=3, message="hi")
         assert trainlive.note("manual note", step=3)
         assert run.log_metrics({"val/loss": 0.2}, step=3, stream="val")
-        assert _wait(lambda: len(srv.records_of_type("metrics")) >= 4)
+        # 等两条流都到齐再比集合：val 可能落在后一个批次里（metric 攒批 0.2s 才 flush），
+        # 只等「≥4 条」会在批次边界上抖动（曾在本套件整体运行时偶发失败）。
+        assert _wait(lambda: {"train", "val"} <=
+                     {r["stream"] for r in srv.records_of_type("metrics")}, timeout=15.0)
         streams = {r["stream"] for r in srv.records_of_type("metrics")}
         assert streams == {"train", "val"}
         vals = [r for r in srv.records_of_type("metrics") if r["stream"] == "val"]

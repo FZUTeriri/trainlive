@@ -101,6 +101,7 @@ class Runtime:
         self.node_id = self.identity.node_id
         self.session_id = new_session_id()
         self._state_client_run_id: Optional[str] = None
+        self._state_finished = False
         self.client_run_id = cfg.client_run_id or _client_run_id(cfg, self.node_id)
         self.run_name = cfg.run_name or self.client_run_id
         self.project = cfg.project or "default"
@@ -114,7 +115,10 @@ class Runtime:
         self._load_state()
         if not cfg.client_run_id and self._state_client_run_id:
             self.client_run_id = self._state_client_run_id
-            self.logger.debug("复用上次的 client_run_id=%s（断网重放同一 run）"
+            self.logger.debug("复用上次的 client_run_id=%s（同一训练日志 + 上次未正常收尾 → 断网重放同一 run）"
+                              % self.client_run_id)
+        elif not cfg.client_run_id:
+            self.logger.debug("新建 client_run_id=%s（无可用状态 / 换了训练日志 / 上次已干净收尾）"
                               % self.client_run_id)
 
         self.wal = WalBuffer(cfg.buffer_dir, max_bytes=cfg.buffer_max_mb * 1024 * 1024,
@@ -198,8 +202,14 @@ class Runtime:
                 data = json.load(fh)
             if isinstance(data, dict):
                 self.run_id = data.get("run_id") or None
-                # 断网重放：必须复用上次的 client_run_id，否则补发数据会落到另一个 run
-                self._state_client_run_id = data.get("client_run_id") or None
+                self._state_finished = bool(data.get("finished"))
+                prev_log = data.get("log_path")
+                # 断网重放：**只有同一份训练日志**才复用 client_run_id，否则补发数据会落到另一个 run。
+                # 另加一道闸：上次若是干净收尾（finished=True），也必须新建 run ——
+                # 否则「上一次训练」会把新训练的指标吸走（真机已踩：新训练挂到 1.5 天前的旧 run 上）。
+                same_log = bool(prev_log and self.cfg.log_path and prev_log == self.cfg.log_path)
+                if data.get("client_run_id") and same_log and not self._state_finished:
+                    self._state_client_run_id = data.get("client_run_id") or None
         except Exception:
             self.run_id = None
 
@@ -212,6 +222,8 @@ class Runtime:
                 "client_run_id": self.client_run_id,
                 "node_id": self.node_id,
                 "session_id": self.session_id,
+                "log_path": self.cfg.log_path,
+                "finished": self._state_finished,
                 "seq": self.pipeline.seq_watermark(),
                 "saved_at_unix_ms": int(time.time() * 1000),
             }
@@ -1068,6 +1080,8 @@ class Runtime:
                 finished_at_ms=int(time.time() * 1000))
             self.pipeline.submit(fin, P0)
             self.pipeline.flush(timeout_s=self.cfg.flush_timeout_s)
+            # 标记「干净收尾」：下次启动不复用本次 client_run_id，必须新建 run
+            self._state_finished = True
             self._save_state()
             # 等待把收尾批次真正发出去：预算 = max(drain_s, flush_timeout_s)，
             # 导入模式下默认 2 s（docs/02 §4.3 契约 3：finish 的等待上限 = flush(2.0)）

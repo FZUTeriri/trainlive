@@ -425,6 +425,18 @@ def upsert_run_register(cur, rec: dict, *, node_id: str, provisional: bool = Fal
         "SELECT run_id, status FROM runs WHERE project = %s AND client_run_id = %s",
         (project, client_run_id),
     ).fetchone()
+    if row is None and not provisional:
+        # A4 可能抢先建了 provisional run（同一 client_run_id，但当时还取不到 project，落到 default）。
+        # 正式 register 到达时应当**认领**它，而不是再建一个 —— 否则每次训练都会多一个空 run。
+        row = cur.execute(
+            """SELECT run_id, status FROM runs
+                WHERE client_run_id = %s AND provisional
+                ORDER BY created_at_ms LIMIT 1""",
+            (client_run_id,),
+        ).fetchone()
+        if row:
+            cur.execute("UPDATE runs SET project = %s WHERE run_id = %s",
+                        (project, row["run_id"]))
     if row:
         # 重新注册（客户端重启）：补全元数据，但**不覆盖**已终结的状态
         cur.execute(

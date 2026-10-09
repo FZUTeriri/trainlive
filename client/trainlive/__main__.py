@@ -42,6 +42,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--config", dest="config_path", default=None, help="训练 YAML（登记摘要）")
     s.add_argument("--script", dest="script_path", default=None, help="训练启动脚本")
     s.add_argument("--run-name", default=None)
+    s.add_argument("--client-run-id", dest="client_run_id", default=None,
+                   help="显式指定 run 标识（默认由 --run-name 推导；用于强制新建或强制续接同一 run）")
     s.add_argument("--project", "--experiment", dest="project", default=None,
                    help="分组名（兼容 CP0 mlflow sidecar 的 --experiment）")
     s.add_argument("--node", dest="node_id", default=None,
@@ -190,7 +192,13 @@ def cmd_sidecar(args: argparse.Namespace) -> int:
                         parent_gone_since = now
                         logger.info("父进程已退出，%.0fs 后收尾" % cfg.parent_exit_grace_s)
                     elif now - parent_gone_since > cfg.parent_exit_grace_s:
-                        status = "finished" if cond.get("reached_total") else "aborted"
+                        # 已检测到训练失败标记时，失败必须优先于"父进程退出"的推断，
+                        # 否则会把 failed 报成 aborted/finished（真机踩过）。
+                        if rt.failure_excerpt:
+                            status = "failed"
+                            exit_code = 1
+                        else:
+                            status = "finished" if cond.get("reached_total") else "aborted"
                         break
             if cfg.max_seconds > 0 and (now - t0) >= cfg.max_seconds:
                 logger.info("达到 --max-seconds=%.1f，收尾退出" % cfg.max_seconds)
