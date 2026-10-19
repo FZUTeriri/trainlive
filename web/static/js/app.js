@@ -77,8 +77,7 @@
   // ---------------------------------------------------------------- 图表控件
   // 键 → 元素 id。**新增图表只需加一行**（原来硬编码 3 张图，加第 4 张会静默失效）
   var CHART_EL = {
-    loss: 'tl-chart-loss',
-    val_loss: 'tl-chart-val',
+    loss: 'tl-chart-loss', // train/loss 与 val/loss 已合并为同一张图
     lr: 'tl-chart-lr',
     grad_norm: 'tl-chart-grad'
   };

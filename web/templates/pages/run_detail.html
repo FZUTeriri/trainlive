@@ -10,9 +10,12 @@
 {% else %}
 
 {# ============ 1. 头部 ============ #}
+{# 注意：这两个属性是 **API 根路径**（不是完整 URL）—— live.js 会把
+   `/runs/{id}/incremental` 拼在后面（见 metric_store.js 的 incrementalUrl）。
+   写成完整 URL 会拼成 `.../incremental/runs/{id}/incremental` ⇒ 404、增量刷新静默失效。 #}
 <section class="runhead" data-tl-live="run" data-run-id="{{ run.run_id }}" data-since-seq="{{ since_seq }}"
-         data-incremental-url="{{ api_base }}/runs/{{ run.run_id }}/incremental"
-         data-incremental-fallback="{{ frag_base }}/runs/{{ run.run_id }}/incremental">
+         data-incremental-url="{{ api_base }}"
+         data-incremental-fallback="{{ frag_base }}">
   <div class="runhead-main">
     <div class="runhead-title">
       <span class="pill {{ run.status_class }}" data-tl-status>{{ run.status_label }}</span>
@@ -149,36 +152,18 @@
     <div class="charts">
       <div class="chartbox">
         <header>
-          <span>loss（train）</span>
+          <span>loss（train + val）</span>
           <span class="chartctl">
             <button class="btn btn-xs" type="button" data-tl-log-toggle="loss" title="切换 Y 轴线性/对数">对数轴</button>
             <button class="btn btn-xs btn-ghost" type="button" data-tl-chart-reset="loss">重置缩放</button>
           </span>
         </header>
-        <div class="chart" id="tl-chart-loss" data-tl-chart="loss" data-tl-series="train/loss"></div>
-      </div>
-      <div class="chartbox">
-        <header>
-          <span>验证 loss（val/loss）</span>
-          <span class="chartctl">
-            <button class="btn btn-xs" type="button" data-tl-log-toggle="val_loss" title="切换 Y 轴线性/对数">对数轴</button>
-            <button class="btn btn-xs btn-ghost" type="button" data-tl-chart-reset="val_loss">重置缩放</button>
-          </span>
-        </header>
-        {# 第 4 个指标：val/loss 独立成图。无 val 数据时按契约"未启用验证"，不画 0、不画空线 #}
-        {% if metrics.val_available %}
-          <div class="chart" id="tl-chart-val" data-tl-chart="val_loss" data-tl-series="val/loss"></div>
-        {% else %}
-          <div class="chart chart-inactive" id="tl-chart-val" data-tl-chart="val_loss" data-tl-series="val/loss"
-               data-tl-empty="{{ val_state.title }}">
-            <div class="chart-empty muted">
-              {{ val_state.title }}
-              {% if val_state.kind == 'disabled' %}
-                <span class="small">（val_interval={{ run.val_interval | fmt_num(0) }}，配置关闭）</span>
-              {% elif val_state.kind == 'enabled_no_data' %}
-                <span class="small">（已启用，还没到第一个验证 step）</span>
-              {% endif %}
-            </div>
+        {# train/loss 与 val/loss **合并成一张图**：原始值（逐 step）+ EMA 平均值 + 验证点。
+           val 缺失时照常画 train（不画 0、不画空线），只在图下给一句"未启用验证"的说明。 #}
+        <div class="chart chart-tall" id="tl-chart-loss" data-tl-chart="loss" data-tl-series="train/loss,val/loss"></div>
+        {% if not metrics.val_available %}
+          <div class="chart-note muted" data-tl-val-note>
+            {{ val_state.title }}{% if val_state.kind == 'disabled' %}<span class="small">（val_interval={{ run.val_interval | fmt_num(0) }}，配置关闭）</span>{% elif val_state.kind == 'enabled_no_data' %}<span class="small">（已启用，还没到第一个验证 step）</span>{% endif %}
           </div>
         {% endif %}
       </div>

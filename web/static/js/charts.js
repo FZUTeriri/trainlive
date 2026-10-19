@@ -5,7 +5,12 @@
  *   - 一次 init，多次 setOption 合并更新 ⇒ 增量轮询**不重画、不闪烁**；
  *   - `connectNulls:false`：缺口处曲线**断开**，绝不插值；
  *   - val 缺失时不创建任何 val 系列（不画 0 线、不画空线）；
- *   - 四张图用 `echarts.connect` 联动缩放，共享同一 step 轴；
+ *   - 三张图用 `echarts.connect` 联动缩放，共享同一 step 轴；
+ *   - **派生序列（EMA 平滑）**：条目声明 `smooth: <alpha>` 即由源 metric 算出平滑线，
+ *     同一个 metric 可同时画原始值 + 平均值（见 run_detail 的 loss 图）；
+ *     派生序列每次从完整序列重算 ⇒ 增量轮询幂等、乱序补点也正确；
+ *   - 条目的 `label` 是**图例名**，`valueLabel: true` 才是"把数值标在点旁"（稀疏序列用）；
+ *     `dashed` / `width` / `symbolSize` / `color` 可逐条覆盖默认线型；
  *   - **尺寸自适应容器宽高**（ResizeObserver + 防抖 + 尺寸去重），不再只依赖 window.resize；
  *   - 工具箱的 `dataZoom` 提供**框选缩放**；`yAxis.type` 可切 log（存在非正值时拒绝切换并说明原因）；
  *   - 单图超过 4000 点时拒绝渲染并提示缩小范围（docs/02 §5.4）。
@@ -52,26 +57,87 @@
     return data.length;
   }
 
+  /** 序列在 option / registry 里的唯一 id：默认取 metric；**派生序列**（如 EMA）必须自带 key。 */
+  function seriesKey(item) {
+    return item.key || item.metric;
+  }
+
+  /**
+   * 指数移动平均（EMA）平滑：`ema[i] = a*x[i] + (1-a)*ema[i-1]`（a = 平滑系数，越小越平滑）。
+   *
+   * 三条约定（与 docs/02 §5.4"绝不插值"一致）：
+   *   - 第一个**非空**值直接当种子（等价 pandas `ewm(adjust=False)` 的起点），不做冷启动填充；
+   *   - 遇到 null（缺口）**不更新**累加器，且该点仍输出 null ⇒ 平滑线同样断开，不跨缺口连线；
+   *   - 每次都从完整序列重算：增量轮询幂等，乱序补点（断线回放）也能得到正确结果。
+   */
+  function computeEma(points, alpha) {
+    var out = [];
+    var prev = null;
+    for (var i = 0; i < points.length; i += 1) {
+      var value = points[i][1];
+      if (value === null || value === undefined) {
+        out.push([points[i][0], null]);
+        continue;
+      }
+      prev = prev === null ? value : alpha * value + (1 - alpha) * prev;
+      out.push([points[i][0], prev]);
+    }
+    return out;
+  }
+
+  /** spec.series 里声明了 `smooth` 的项 = 派生序列：数据由源 metric 算出，不直接来自后端。 */
+  function isDerived(item) {
+    return item.smooth !== undefined && item.smooth !== null;
+  }
+
+  /**
+   * 由条目标签构造一条 ECharts 折线序列。
+   * `mount`（首屏）与 `append`（新序列首次出现，例如事后才有的 val/loss）共用，
+   * 保证"迟到的序列"也带上正确的颜色/线型/标注，而不是落到 ECharts 默认样式。
+   */
+  function lineSeries(item, index, data) {
+    var dashed = item.dashed !== undefined ? item.dashed === true : item.showSymbol === true;
+    var width = item.width !== undefined ? item.width : (item.showSymbol === true ? 1.0 : 1.7);
+    var symbolSize = item.symbolSize !== undefined ? item.symbolSize : (item.showSymbol === true ? 6 : 4);
+    var color = item.color || COLORS[index % COLORS.length];
+    var out = {
+      id: seriesKey(item),
+      name: item.label || item.metric,
+      type: 'line',
+      showSymbol: item.showSymbol === true,
+      symbol: 'circle',
+      symbolSize: symbolSize,
+      connectNulls: false,
+      sampling: 'none',
+      animation: false,
+      lineStyle: { width: width, type: dashed ? 'dashed' : 'solid' },
+      itemStyle: { color: color },
+      emphasis: { focus: 'series' },
+      data: data
+    };
+    if (item.valueLabel === true) {
+      // 稀疏序列（如 val/loss，几十个点）在点旁标出数值；密集序列不要开，否则标签糊成一片
+      out.label = {
+        show: true,
+        position: item.labelPosition || 'top',
+        distance: 6,
+        fontSize: 11,
+        color: color,
+        formatter: function (params) {
+          var value = params.value;
+          var y = value && value.length ? value[1] : value;
+          return y === null || y === undefined ? '' : fmtAxis(y);
+        }
+      };
+    }
+    return out;
+  }
+
   function buildOption(spec) {
     var timeAxis = !!spec.timeAxis;
     var logOn = !!spec.log && spec.logAllowed;
     var series = (spec.series || []).map(function (item, index) {
-      var data = toPoints(item.points);
-      return {
-        id: item.metric,
-        name: item.label || item.metric,
-        type: 'line',
-        showSymbol: item.showSymbol === true,
-        symbol: 'circle',
-        symbolSize: item.showSymbol ? 6 : 4,
-        connectNulls: false,
-        sampling: 'none',
-        animation: false,
-        lineStyle: { width: item.showSymbol ? 1.0 : 1.7, type: item.showSymbol ? 'dashed' : 'solid' },
-        itemStyle: { color: item.color || COLORS[index % COLORS.length] },
-        emphasis: { focus: 'series' },
-        data: data
-      };
+      return lineSeries(item, index, toPoints(item.points));
     });
 
     var markAreas = (spec.gaps || []).map(function (gap) {
@@ -89,7 +155,10 @@
       animationDurationUpdate: 0,
       color: COLORS,
       grid: { left: 62, right: 22, top: series.length > 1 ? 30 : 18, bottom: 52, containLabel: false },
-      legend: series.length > 1 ? { top: 2, right: 96, itemWidth: 14, itemHeight: 8, textStyle: { fontSize: 11 } } : undefined,
+      // 多序列（如合并后的 loss 图：原始值 + EMA + val）必须有图例，否则分不清哪条是哪条。
+      // right 要给右上角 toolbox 留够宽度（dataZoom 两个图标 + 重置 + 存图 ≈ 90 px），
+      // 否则图例最后一个名字会被按钮压住（2026-10-19 浏览器实测）。
+      legend: series.length > 1 ? { top: 2, right: 132, itemWidth: 14, itemHeight: 8, textStyle: { fontSize: 11 } } : undefined,
       tooltip: {
         trigger: 'axis',
         axisPointer: { type: 'cross' },
@@ -227,8 +296,18 @@
     if (!entry) return null;
     entry.spec = spec || {};
     entry.data = Object.create(null);
+    // 先落源序列，再算派生序列（EMA 依赖源数据已就位）
     (spec.series || []).forEach(function (item) {
-      entry.data[item.metric] = toPoints(item.points);
+      if (!entry.data[item.metric]) entry.data[item.metric] = toPoints(item.points);
+      if (!isDerived(item)) return;
+      entry.data[seriesKey(item)] = computeEma(entry.data[item.metric], item.smooth);
+    });
+    // buildOption 取"已算好"的点：派生序列用 registry 里的 EMA 结果，而不是条目自带的原始点
+    var optionSeries = (spec.series || []).map(function (item) {
+      var copy = {};
+      Object.keys(item).forEach(function (key) { copy[key] = item[key]; });
+      copy.points = entry.data[seriesKey(item)];
+      return copy;
     });
     var flat = [];
     Object.keys(entry.data).forEach(function (key) { flat = flat.concat(entry.data[key]); });
@@ -244,7 +323,7 @@
     }
     entry.refused = false;
     TL._notice(el, null);
-    entry.chart.setOption(buildOption({ series: spec.series, log: false, logAllowed: entry.logAllowed, timeAxis: spec.timeAxis, xName: spec.xName, yName: spec.yName, gaps: spec.gaps, name: spec.name }), { notMerge: true });
+    entry.chart.setOption(buildOption({ series: optionSeries, log: false, logAllowed: entry.logAllowed, timeAxis: spec.timeAxis, xName: spec.xName, yName: spec.yName, gaps: spec.gaps, name: spec.name }), { notMerge: true });
     entry.setOptionCalls += 1;
     return entry;
   };
@@ -258,24 +337,49 @@
     if (!entry || !records || !records.length) return { added: 0 };
     var updates = [];
     var seen = Object.create(null);
+    var fresh = Object.create(null); // 本次才出现的序列 ⇒ 要给完整样式，不能只给 data
     records.forEach(function (record) {
       if (!record || !record.metric) return;
       if (!entry.data[record.metric]) {
         entry.data[record.metric] = []; // 新指标（例如事后启用验证）⇒ 追加一条新系列，不重画已有的
-        seen[record.metric] = true;
+        fresh[record.metric] = true;
       }
       entry.data[record.metric].push([record.step, record.value === undefined ? null : record.value]);
       seen[record.metric] = true;
     });
-    Object.keys(seen).forEach(function (metric) {
-      var data = entry.data[metric];
-      if (data.length > (entry.spec && entry.spec.maxPoints ? entry.spec.maxPoints : 4000)) {
+
+    // 派生序列（EMA）：源 metric 有更新就**整体重算** —— 增量幂等，乱序补点也正确
+    var specSeries = (entry.spec && entry.spec.series) || [];
+    specSeries.forEach(function (item) {
+      if (!isDerived(item) || !seen[item.metric]) return;
+      var key = seriesKey(item);
+      if (!entry.data[key]) fresh[key] = true;
+      entry.data[key] = computeEma(entry.data[item.metric] || [], item.smooth);
+      seen[key] = true;
+    });
+
+    var specByKey = Object.create(null);
+    var specIndex = Object.create(null);
+    specSeries.forEach(function (item, index) {
+      specByKey[seriesKey(item)] = item;
+      specIndex[seriesKey(item)] = index;
+    });
+
+    var limit = entry.spec && entry.spec.maxPoints ? entry.spec.maxPoints : 4000;
+    Object.keys(seen).forEach(function (key) {
+      var data = entry.data[key];
+      if (data.length > limit) {
         entry.tooMany = true;
         entry.refused = true;
         TL._notice(entry.el, '数据点超过上限，已停止渲染 —— 请缩小 step 范围。');
         return;
       }
-      updates.push({ id: metric, data: data });
+      if (fresh[key] && specByKey[key]) {
+        // 迟到的序列（val/loss 到第一个验证 step 才出现）也要有正确的颜色/线型/数值标注
+        updates.push(lineSeries(specByKey[key], specIndex[key], data));
+      } else {
+        updates.push({ id: key, data: data });
+      }
     });
     if (!updates.length || entry.refused) return { added: 0 };
     // notMerge:false ⇒ ECharts 合并更新（保留缩放窗口与其它系列），animationDurationUpdate=0 ⇒ 无闪烁
@@ -408,4 +512,5 @@
 
   TL.registry = registry;
   TL.fmtAxis = fmtAxis;
+  TL.computeEma = computeEma;   // 供单测直接验证平滑口径
 })(typeof window !== 'undefined' ? window : this);

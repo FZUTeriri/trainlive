@@ -1,4 +1,4 @@
-/* trainlive · 图表尺寸自适应 + 第四指标(val/loss) 回归测试
+/* trainlive · 图表尺寸自适应 + 稀疏序列(val/loss) 回归测试
  *
  * 覆盖两个用户报告的缺陷：
  *   (A) "所有的四个训练曲线应该可以自适应窗口宽度，现在它还不能自适应窗口宽度"
@@ -8,7 +8,10 @@
  *       修复：ResizeObserver 观测容器 + rAF 防抖 + 尺寸去重 + 首帧校正。
  *
  *   (B) "再加一个指标作为显示的第四个指标，就是验证集的 val-loss"
- *       —— 需要第 4 张图能独立挂载 val/loss，且 val 无数据时**不画空线/0 线**。
+ *       —— 需要 val/loss 能被挂载，且 val 无数据时**不画空线/0 线**。
+ *       现状（2026-10-19 起）：val/loss 已与 train/loss **合并进同一张图**，
+ *       不再单独成图；本文件用自建的 c-loss/c-lr/c-grad/c-val 容器验证
+ *       charts.js 对**稀疏序列**的通用处理（空序列不建 series、迟到的点只追加）。
  *
  * 用法：node js_charts_resize_test.js <charts.js 路径>
  */

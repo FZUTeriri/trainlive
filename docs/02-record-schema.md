@@ -309,7 +309,7 @@
 
 设计取舍：
 - **一条记录承载一个 step 的全部指标**（而不是"每指标一条"）：保证一个 step 的指标原子落库、UI 一次取全，且 8 个 key 复用同一 `step` 主键天然去重。
-- 服务端**只存原始值**，派生值（samples/s、loss 平滑、EMA）在查询时算或物化在 `hw_rollups` 式的汇总表里；避免"客户端算一套、服务端算一套"口径漂移。
+- 服务端**只存原始值**，派生值（samples/s、EMA 平滑）在查询时算或物化在 `hw_rollups` 式的汇总表里；避免"客户端算一套、服务端算一套"口径漂移。**唯一例外是图表上的 EMA 平滑**（§5.4）：它只在 UI 侧（`charts.js`）算这一份，服务端不参与，因此不存在两边口径漂移的问题。
 - 非 step 对齐的指标（如每个 epoch 的吞吐）用 `stream="aux"` + `step` 语义按上报方定义，并在 `values` 里同时给 `aux/*` 键；v1 不鼓励使用。
 
 ### 2.4 记录类型 `event`（事件时间线）
@@ -1224,7 +1224,7 @@ VAL_RE = re.compile(r"validation after iteration\s+(?P<iter>\d+).*?validation lo
 | Tab | 要素 |
 |---|---|
 | 概览 | 状态与时长、进度（step/total + ETA：用最近 20 step 的平均 `iteration_time_ms` 外推）、关键指标 4 卡（当前 loss / 最优 val loss / lr / 采集健康）、节点与卡拓扑小图（8 卡网格 + 每卡 util 底色）、最近 5 条事件、最新 `sys.snapshot` 摘要（驱动/CANN/型号/卡数）|
-| 指标 | `train/loss` 与 `val/loss` 同图（val 用散点/标记）、`train/lr`、`train/grad_norm`、`train/iteration_time_ms`、派生吞吐（samples/s）；X 轴 step，Y 轴可切 log；平滑（EMA/移动中位数，UI 侧，默认关）、区间缩放、hover 十字线显示精确值、图例可关单条；**下载 CSV**（当前视图范围）|
+| 指标 | `train/loss` 与 `val/loss` **同一张图**（val 用实线圆点 + 点旁数值标注）、`train/lr`、`train/grad_norm`、`train/iteration_time_ms`、派生吞吐（samples/s）；X 轴 step，Y 轴可切 log；loss 图**同时画原始值与 EMA 平均值**（EMA 0.25，UI 侧派生，见 §5.4）、区间缩放、hover 十字线显示精确值、图例可关单条；**下载 CSV**（当前视图范围）|
 | 硬件 | 上：8 卡 × 指标的**热力带**（util/HBM/温度/功耗 四个小热力条，横轴时间）；下：折线图（默认 avg util + max temp + sum power 三条聚合线，可展开逐卡 8 条）；采样间隔变化以竖虚线标注（`interval_s` 变化点）；**缺采样以断线显示**（不做插值）；时间轴用校正后时间 |
 | 配置 | 左：`config.key_params` 表格（lr/train_iters/save_interval/micro_batch_size/并行策略…）；右：YAML 原文只读查看器（语法高亮、行号、可复制、可全屏）；下方：启动脚本全文、`config.sha256` 与"同配置的其它 run"链接 |
 | 事件 | 竖向时间线，按 `severity` 着色；每条显示 `kind`、step、时间、`message`、payload 折叠表格；支持按 kind 过滤；checkpoint 事件带"去归档"按钮（跳到 P3 并预填） |
@@ -1320,6 +1320,9 @@ location = /api/v1/stream/runs {
 | 前端渲染 | 单图 ≤ 4000 点；超过则拒绝渲染并提示"请缩小时间范围" | 避免浏览器卡死 |
 | 采样间隔变化 | 图上用竖虚线 + tooltip 标注 `interval_s` 旧→新 | 采样密度变化必须可解释 |
 | 缺失数据 | 断线（`null` gap），**绝不插值** | 插值会把"采集断了"伪装成"指标平稳" |
+| 原始值 + 平均值同图 | 序列声明 `smooth: <alpha>` ⇒ 由 `charts.js` 从**源序列**派生一条 EMA 线，与原始值各画一条（相同 metric 靠 `key` 区分 series id） | 原始值看波动与突刺、平均值看趋势，同图对照不用切页 |
+| 平滑的增量正确性 | 每次轮询**从完整源序列整体重算**（不是逐点递推累加），缺口处输出 `null` 且不更新累加器 | 增量幂等；补点/乱序插入后曲线不漂移、不跨缺口连线 |
+| `train/loss` 与 `val/loss` | 合并到**同一张图**（val 稀疏 ⇒ 实线圆点 + 值标注） | 直接判断"验证 loss 是否跟随训练 loss 下降"，比两图来回对照直观 |
 | 时间轴 | 统一用校正后 `ts_ms`；UI 全局时区 = 浏览器本地时区，tooltip 同时显示 UTC | 跨机对齐已由 §2.11 保证 |
 
 ### 5.5 v1 边界（明确非目标，防止范围蔓延）

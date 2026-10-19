@@ -144,16 +144,12 @@
     var lrValue = store.lastValue('train/lr');
     if (lrValue !== null) setText('[data-tl-kpi="lr"]', fmtNum(lrValue, 4));
 
-    // 第 4 指标 val/loss：KPI 随轮询更新；首个 val 点到达时清掉"未启用验证"占位
+    // val/loss：KPI 随轮询更新；首个 val 点到达时清掉图下的"未启用验证"说明
     var valValue = store.lastValue('val/loss');
     if (valValue !== null && valValue !== undefined) {
       setText('[data-tl-kpi="val"]', fmtNum(valValue, 4));
-      var valBox = document.getElementById('tl-chart-val');
-      if (valBox) {
-        var empty = valBox.querySelector('.chart-empty');
-        if (empty) empty.remove();
-        valBox.classList.remove('chart-inactive');
-      }
+      var valNote = document.querySelector('[data-tl-val-note]');
+      if (valNote) valNote.remove();
     }
 
     if (payload.events && payload.events.length) {
@@ -185,6 +181,20 @@
     };
   }
 
+  /**
+   * loss 图的序列构成（train 与 val 同图）。
+   *
+   * 注意 `label` 是**图例名**；`valueLabel: true` 才是"把数值标在点旁"。
+   * EMA 用 `smooth: 0.25` 声明成派生序列：由 charts.js 从源 metric 算出平滑线，
+   * 增量轮询时随源数据整体重算，因此曲线不会因分页/补点而漂移。
+   * `key` 必须显式给：同一个 metric 要画两条线，不能共用 series id。
+   */
+  var LOSS_SERIES = [
+    { metric: 'train/loss', label: 'train loss（逐 step）', color: '#9ec5fe', width: 1.2 },
+    { metric: 'train/loss', key: 'train/loss#ema0.25', smooth: 0.25, label: 'train loss（EMA 0.25）', color: '#1f6feb', width: 2.4 },
+    { metric: 'val/loss', label: 'val loss', color: '#dc2626', showSymbol: true, dashed: false, width: 1.8, symbolSize: 6, valueLabel: true }
+  ];
+
   function startRunLive() {
     var host = document.querySelector('[data-tl-live="run"]');
     if (!host) return;
@@ -201,18 +211,30 @@
     var fallback = host.getAttribute('data-incremental-fallback');
     var module = window.TLMetricStore;
 
-    // 首屏初始化四个图表（只 init 一次；之后一律 append）
-    // 第 4 个指标 = val/loss（独立成图）。无 val 数据时不建系列，显示"未启用验证"占位。
-    ['tl-chart-loss', 'tl-chart-val', 'tl-chart-lr', 'tl-chart-grad'].forEach(function (elId) {
+    // 首屏初始化三张图（只 init 一次；之后一律 append）
+    // loss 图把 train/loss 与 val/loss 合在一起：原始值 + EMA 平均值 + 验证点。
+    // 无 val 数据时不建 val 系列（不画 0/空线），图下由模板给"未启用验证"说明。
+    ['tl-chart-loss', 'tl-chart-lr', 'tl-chart-grad'].forEach(function (elId) {
       var el = document.getElementById(elId);
       if (!el) return;
       var wanted = (el.getAttribute('data-tl-series') || '').split(',').map(function (s) { return s.trim(); });
       var series = [];
-      wanted.forEach(function (metric) {
-        var stream = metric.indexOf('val/') === 0 ? 'val' : 'train';
-        if (!store.has(metric, stream)) return; // val 无数据 ⇒ 不创建系列（不画 0/空线）
-        series.push({ metric: metric, label: metric, points: store.get(metric, stream).points });
-      });
+      if (elId === 'tl-chart-loss') {
+        LOSS_SERIES.forEach(function (item) {
+          var stream = item.metric.indexOf('val/') === 0 ? 'val' : 'train';
+          if (!store.has(item.metric, stream)) return; // val 无数据 ⇒ 不创建系列
+          var spec = {};
+          Object.keys(item).forEach(function (k) { spec[k] = item[k]; });
+          spec.points = store.get(item.metric, stream).points;
+          series.push(spec);
+        });
+      } else {
+        wanted.forEach(function (metric) {
+          var stream = metric.indexOf('val/') === 0 ? 'val' : 'train';
+          if (!store.has(metric, stream)) return; // val 无数据 ⇒ 不创建系列（不画 0/空线）
+          series.push({ metric: metric, label: metric, points: store.get(metric, stream).points });
+        });
+      }
       // 无数据时给一张空图（坐标轴仍在，占位文案由模板渲染），不画空线
       window.TLChart.mount(elId, { series: series, maxPoints: 4000, name: elId });
     });

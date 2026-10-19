@@ -79,9 +79,11 @@ def test_run_detail_core_page(client):
     assert "checkpoint.saved" in html or "权重已落盘" in html
     assert "一键存档" in html
     # 实时增量刷新：2 s 轮询 + 主/备 URL
+    # 注意：这两个属性是 **API 根路径**，`/runs/{id}/incremental` 由前端 incrementalUrl() 去拼。
+    # 曾经把它写成完整 URL ⇒ 前端再拼一次 ⇒ 404，曲线只在首屏有数据、之后静默停更（见 test_incremental.py）。
     assert 'data-tl-live="run"' in html
-    assert "/api/v1/runs/01J8ZQ7K3M9WQ2V0/incremental" in html
-    assert "/fragments/runs/01J8ZQ7K3M9WQ2V0/incremental" in html
+    assert 'data-incremental-url="/api/v1"' in html
+    assert 'data-incremental-fallback="/fragments"' in html
 
 
 def test_run_detail_embeds_metrics_json_for_echarts(client):

@@ -6,7 +6,10 @@
  *   3. 数据只增长（点数单调递增），已渲染的点不丢；
  *   4. 首次 mount 的 series 里 `connectNulls:false` 且 null 点原样保留（缺口断线）；
  *   5. 存在 ≤0 值时拒绝切对数轴（log 轴画不出来，不能骗人）；
- *   6. 单序列超过 4000 点 ⇒ 拒绝渲染并给出提示（docs/02 §5.4）。
+ *   6. 单序列超过 4000 点 ⇒ 拒绝渲染并给出提示（docs/02 §5.4）；
+ *   7. **派生序列（EMA）**：同一 metric 能同时画原始值 + 平均值，两条 series id 不冲突，
+ *      且增量 append 后的 EMA 与"整段重算"逐点一致（幂等、不漂移）；缺口处 EMA 仍为 null；
+ *   8. `valueLabel: true` 才生成点旁数值标注（稀疏序列用）。
  *
  * 用法：node js_charts_test.js <charts.js 路径>
  */
@@ -128,6 +131,64 @@ check('toolbox 提供 dataZoom（框选缩放）', !!setOptionCalls[0].toolbox.f
 check('x 轴是 step（value 轴）', setOptionCalls[0].xAxis.type === 'value' && setOptionCalls[0].xAxis.name === 'step');
 check('tooltip 十字线', setOptionCalls[0].tooltip.axisPointer.type === 'cross');
 
+// loss 图整条生命周期（mount 一次 + append 两次）结束时的 init 次数：
+// 后续还会挂别的图来做 EMA/标注检查，所以这里先快照，evidence 报的是"这张图"的次数。
+const initCallsAfterLossLifecycle = initCalls;
+
+// ---- 派生序列（EMA 平滑）：同一 metric 同时画原始值 + 平均值 ---------------
+check('暴露 computeEma', typeof TL.computeEma === 'function');
+const emaDirect = TL.computeEma([[1, 1.0], [2, 2.0], [3, 4.0]], 0.25);
+check('EMA 口径 = a*x + (1-a)*prev，种子取首个值',
+      emaDirect[0][1] === 1.0 && emaDirect[1][1] === 1.25 && emaDirect[2][1] === 1.9375,
+      JSON.stringify(emaDirect));
+const emaGap = TL.computeEma([[1, 1.0], [2, null], [3, 3.0]], 0.25);
+check('EMA 遇缺口不更新累加器，该点仍为 null（不跨缺口连线）',
+      emaGap[1][1] === null && emaGap[2][1] === 1.5, JSON.stringify(emaGap));
+
+makeElement('tl-chart-ema');
+TL.mount('tl-chart-ema', {
+  series: [
+    { metric: 'train/loss', label: 'raw', color: '#9ec5fe', width: 1.2, points: [[1, 1.0], [2, 2.0], [3, 4.0]] },
+    { metric: 'train/loss', key: 'train/loss#ema0.25', smooth: 0.25, label: 'ema', color: '#1f6feb', width: 2.4 }
+  ]
+});
+const emaOption = setOptionCalls[setOptionCalls.length - 1];
+check('同一 metric 产出两条 series（原始 + 平均值）', emaOption.series.length === 2,
+      JSON.stringify(emaOption.series.map(function (s) { return s.id; })));
+check('两条 series 的 id 不冲突',
+      emaOption.series[0].id === 'train/loss' && emaOption.series[1].id === 'train/loss#ema0.25',
+      JSON.stringify(emaOption.series.map(function (s) { return s.id; })));
+check('EMA 序列画的是平均值，不是原始值', emaOption.series[1].data[2][1] === 1.9375,
+      JSON.stringify(emaOption.series[1].data));
+check('原始/平均值各自保留线宽与颜色',
+      emaOption.series[0].lineStyle.width === 1.2 && emaOption.series[1].lineStyle.width === 2.4 &&
+      emaOption.series[0].itemStyle.color === '#9ec5fe' && emaOption.series[1].itemStyle.color === '#1f6feb');
+
+// 增量 append 后 EMA 必须与"整段重算"逐点一致（幂等、不漂移）
+TL.append('tl-chart-ema', [{ metric: 'train/loss', step: 4, value: 8.0 }]);
+const emaUpdates = setOptionCalls[setOptionCalls.length - 1].series;
+const emaSeriesUpdate = emaUpdates.filter(function (s) { return s.id === 'train/loss#ema0.25'; })[0];
+check('append 带上重算后的 EMA 序列', !!emaSeriesUpdate,
+      JSON.stringify(emaUpdates.map(function (s) { return s.id; })));
+const emaExpected = TL.computeEma([[1, 1.0], [2, 2.0], [3, 4.0], [4, 8.0]], 0.25)
+  .map(function (p) { return p[1]; });
+check('增量 EMA == 整段重算（不漂移）',
+      JSON.stringify(emaSeriesUpdate.data.map(function (p) { return p[1]; })) === JSON.stringify(emaExpected),
+      JSON.stringify([emaSeriesUpdate.data.map(function (p) { return p[1]; }), emaExpected]));
+
+// 数值标注（图表上的"平均值/验证值"标签）：只在显式 valueLabel 时出现
+makeElement('tl-chart-vlabel');
+TL.mount('tl-chart-vlabel', {
+  series: [{ metric: 'val/loss', label: 'val loss', color: '#dc2626',
+             showSymbol: true, dashed: false, width: 1.8, symbolSize: 6, valueLabel: true,
+             points: [[20, 1.674]] }]
+});
+const vlSeries = setOptionCalls[setOptionCalls.length - 1].series[0];
+check('valueLabel 生成点旁数值标注', !!(vlSeries.label && vlSeries.label.show));
+check('showSymbol + dashed:false ⇒ 实线带圆点（稀疏验证点）',
+      vlSeries.showSymbol === true && vlSeries.lineStyle.type === 'solid' && vlSeries.symbolSize === 6,
+      JSON.stringify(vlSeries.lineStyle));
+
 // ---- 对数轴：允许 / 拒绝 --------------------------------------------------
 check('全为正 ⇒ 可切对数轴', TL.setLog('tl-chart-loss', true) === true);
 const yAxisUpdate = setOptionCalls[setOptionCalls.length - 1].yAxis;
@@ -146,13 +207,18 @@ const result = {
   ok: failures.length === 0,
   failures: failures,
   evidence: {
-    init_calls: initCalls,
+    init_calls: initCallsAfterLossLifecycle,
     set_option_calls: debug.setOptionCalls,
     append_calls: debug.appendCalls,
     points_after_two_polls: debug.pointCounts['train/loss'],
     append_notMerge: setOptionOptions[1].notMerge,
     connectNulls: firstSeries.connectNulls,
-    null_point_preserved: firstSeries.data[2][1] === null
+    null_point_preserved: firstSeries.data[2][1] === null,
+    ema_series_ids: emaOption.series.map(function (s) { return s.id; }),
+    ema_values: emaOption.series[1].data.map(function (p) { return p[1]; }),
+    ema_incremental_matches_recompute:
+      JSON.stringify(emaSeriesUpdate.data.map(function (p) { return p[1]; })) === JSON.stringify(emaExpected),
+    value_label_on_sparse_series: !!(vlSeries.label && vlSeries.label.show)
   }
 };
 process.stdout.write(JSON.stringify(result, null, 2));
