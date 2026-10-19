@@ -1,4 +1,7 @@
-"""七个页面（契约 §4）都能整页渲染，且关键内容出现。
+"""六个页面（契约 §4）都能整页渲染，且关键内容出现。
+
+`/hardware` 已于 2026-10-16 从本应用**移除**（改为 nginx 前缀反代到宿主机原生
+NPU 监控看板，见 deploy/config/nginx.conf），故不在此列表中。
 
 这些用例用假 store 渲染，**在 server-core 完成之前就能跑**。
 """
@@ -11,14 +14,13 @@ PAGES = [
     ("/", "总览"),
     ("/runs", "训练 Run"),
     ("/runs/01J8ZQ7K3M9WQ2V0", "训练曲线"),
-    ("/hardware", "硬件监控"),
     ("/models", "模型 / 产物归档"),
     ("/datasets", "数据集"),
     ("/datasets/3b4c5d6e7f80491a9b2c3d4e5f6a7b8c", "元信息查看器"),
 ]
 
 
-def test_all_seven_pages_render(client):
+def test_all_pages_render(client):
     for path, marker in PAGES:
         response = client.get(path)
         assert response.status_code == 200, f"{path} 渲染失败：{response.status_code}"
@@ -93,12 +95,16 @@ def test_run_detail_embeds_metrics_json_for_echarts(client):
     assert loss_points[2][1] is None, "缺口点必须原样保留 None（前端据此断线）"
 
 
-def test_hardware_page_renders_matrix_and_gaps(client):
-    html = client.get("/hardware").text
+def test_hw_matrix_fragment_renders_matrix_and_freshness(client):
+    """卡矩阵与三级通道新鲜度改由 `/fragments/hw-matrix` 承载。
+
+    原先这些断言打在 `/hardware` 整页上；该页已移除，但**矩阵模板本身还在**
+    （run_detail 里内嵌使用），所以改测片段路由，覆盖不丢。
+    注：原页面的"采样缺口"区块随整页一并删除，故不再断言。
+    """
+    html = client.get("/fragments/hw-matrix").text
     assert "cardgrid" in html
-    assert html.count('data-card-id=') == 8  # CP0 8 卡
-    assert "采样缺口" in html
-    assert "缺 12 点" in html
+    assert html.count("data-card-id=") == 8  # CP0 8 卡
     # 三级通道的新鲜度提示（F3 v1.1）
     assert "各指标族的最后更新时间" in html
     assert "T1" in html and "T2" in html and "T3" in html
@@ -149,12 +155,6 @@ def test_six_fragments_render(client):
     job = client.get("/fragments/archive/jobs/aj-01J8ZQ")
     assert job.status_code == 200
     assert "jobrow" in job.text and "传输中" in job.text
-
-
-def test_hardware_node_redirect(client):
-    response = client.get("/hardware/cp0", follow_redirects=False)
-    assert response.status_code == 307
-    assert response.headers["location"] == "/hardware?node=cp0"
 
 
 def test_unknown_run_renders_guided_empty_state(client, fake_store):

@@ -144,6 +144,18 @@
     var lrValue = store.lastValue('train/lr');
     if (lrValue !== null) setText('[data-tl-kpi="lr"]', fmtNum(lrValue, 4));
 
+    // 第 4 指标 val/loss：KPI 随轮询更新；首个 val 点到达时清掉"未启用验证"占位
+    var valValue = store.lastValue('val/loss');
+    if (valValue !== null && valValue !== undefined) {
+      setText('[data-tl-kpi="val"]', fmtNum(valValue, 4));
+      var valBox = document.getElementById('tl-chart-val');
+      if (valBox) {
+        var empty = valBox.querySelector('.chart-empty');
+        if (empty) empty.remove();
+        valBox.classList.remove('chart-inactive');
+      }
+    }
+
     if (payload.events && payload.events.length) {
       htmxRefresh(host.getAttribute('data-events-url'), '#tl-events');
     }
@@ -189,8 +201,9 @@
     var fallback = host.getAttribute('data-incremental-fallback');
     var module = window.TLMetricStore;
 
-    // 首屏初始化三个图表（只 init 一次；之后一律 append）
-    ['tl-chart-loss', 'tl-chart-lr', 'tl-chart-grad'].forEach(function (elId) {
+    // 首屏初始化四个图表（只 init 一次；之后一律 append）
+    // 第 4 个指标 = val/loss（独立成图）。无 val 数据时不建系列，显示"未启用验证"占位。
+    ['tl-chart-loss', 'tl-chart-val', 'tl-chart-lr', 'tl-chart-grad'].forEach(function (elId) {
       var el = document.getElementById(elId);
       if (!el) return;
       var wanted = (el.getAttribute('data-tl-series') || '').split(',').map(function (s) { return s.trim(); });
@@ -200,6 +213,7 @@
         if (!store.has(metric, stream)) return; // val 无数据 ⇒ 不创建系列（不画 0/空线）
         series.push({ metric: metric, label: metric, points: store.get(metric, stream).points });
       });
+      // 无数据时给一张空图（坐标轴仍在，占位文案由模板渲染），不画空线
       window.TLChart.mount(elId, { series: series, maxPoints: 4000, name: elId });
     });
 

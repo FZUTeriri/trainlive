@@ -28,7 +28,6 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
-from urllib.parse import urlencode
 
 from fastapi import APIRouter, Request
 from fastapi.responses import (
@@ -36,7 +35,6 @@ from fastapi.responses import (
     HTMLResponse,
     JSONResponse,
     PlainTextResponse,
-    RedirectResponse,
     Response,
 )
 from jinja2 import ChainableUndefined, Environment, FileSystemLoader, Undefined, select_autoescape
@@ -2303,61 +2301,10 @@ def page_run_detail(request: Request, run_id: str) -> Response:
     return render("pages/run_detail.html", ctx)
 
 
-@router.get("/hardware", response_class=HTMLResponse)
-def page_hardware(request: Request, node: str | None = None) -> HTMLResponse:
-    issues = PageIssues()
-    nodes = norm_nodes(call("list_nodes", issues=issues, default=None))
-    selected = node or (nodes[0]["node_id"] if nodes else None)
-    hw_latest = norm_hw_latest(
-        call("list_nodes_hw_latest", node_ids=[selected] if selected else None, issues=issues, default=None)
-    )
-
-    latest_run = None
-    hw_series = {"nodes": [], "gaps": [], "bucket_s": "raw"}
-    if selected:
-        payload = call("list_runs", node_id=selected, sort="started_at", order="desc", limit=1, issues=issues, default=None)
-        runs, _c, _t = _norm_runs(payload)
-        if runs:
-            latest_run = runs[0]
-            hw_series = norm_hw_series(
-                call(
-                    "get_run_hw",
-                    latest_run["run_id"],
-                    node_id=selected,
-                    cards=None,
-                    metrics=None,
-                    from_ts_ms=None,
-                    to_ts_ms=None,
-                    bucket_s="raw",
-                    max_points=1200,
-                    issues=issues,
-                    default=None,
-                )
-            )
-    gaps = norm_gaps({"gaps": hw_series.get("gaps")})
-    freshness = metric_freshness(hw_series, nodes_latest=hw_latest)
-    ctx = base_context(issues, active_nav="hardware", title="硬件监控")
-    ctx.update(
-        {
-            "nodes": nodes,
-            "hw_latest": hw_latest,
-            "selected_node": selected,
-            "hw_series": hw_series,
-            "gaps": gaps,
-            "latest_run": latest_run,
-            "freshness": freshness,
-            "freshness_map": freshness_map(freshness),
-            "tier_notes": HW_TIER_NOTES,
-            "suggested_hw_interval_s": 5,
-        }
-    )
-    return render("pages/hardware.html", ctx)
-
-
-@router.get("/hardware/{node_id}")
-def page_hardware_node(node_id: str) -> RedirectResponse:
-    """`/hardware/{node_id}` → `/hardware?node=...`（docs/02 §5.1 P2b）。"""
-    return RedirectResponse(f"/hardware?{urlencode({'node': node_id})}", status_code=307)
+# `/hardware` 与 `/hardware/{node_id}` 两个页面路由已**删除**（2026-10-16）。
+# 硬件页改为在前端 nginx 以 `/hardware/` 前缀**整体反代**到宿主机原生 NPU 监控看板
+# （cpu75 上 npu-mon systemd 常驻服务，:8095），见 deploy/config/nginx.conf。
+# 此处刻意不再注册任何 `/hardware*` 路由：nginx 在前端截获，应用侧不留死代码。
 
 
 @router.get("/models", response_class=HTMLResponse)

@@ -42,7 +42,6 @@ POLL_TARGETS = [
     "/",
     "/runs",
     "/runs/01J8ZQ7K3M9WQ2V0",
-    "/hardware",
     "/models",
     "/datasets",
     "/datasets/3b4c5d6e7f80491a9b2c3d4e5f6a7b8c",

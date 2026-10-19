@@ -44,6 +44,14 @@ COPY deploy/scripts/entrypoint-api.sh /usr/local/bin/entrypoint-api.sh
 RUN chmod 0755 /usr/local/bin/entrypoint-api.sh /app/tools/tlive-* \
  && mkdir -p /var/lib/trainlive
 
+# openssh-client：cpu75 侧**主动拉取**（方案 B）需要 ssh 到节点跑 npu-smi。
+# 只装客户端（不装 sshd），镜像仍保持无 daemon。
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends openssh-client; \
+    rm -rf /var/lib/apt/lists/*; \
+    command -v ssh
+
 WORKDIR /app/server
 EXPOSE 8000
 

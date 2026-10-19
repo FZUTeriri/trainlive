@@ -353,13 +353,6 @@ def test_system_snapshot_grouped_by_nodes_renders(core_client):
     assert "暂无系统快照" not in html
 
 
-def test_node_disk_from_sys_snapshot(core_client):
-    html = core_client.get("/hardware").text
-    assert "Ascend 910B4 × 8" in html
-    assert "2.00 TB" in html, "节点本地盘余量应从 sys_snapshot.mounts 推导"
-    assert "24.1.rc3 / 9.1.0" in html
-
-
 def test_asset_and_job_shapes_render(core_client):
     run_html = core_client.get("/runs/01J8ZQ7K3M9WQ2V0").text
     models_html = core_client.get("/models").text
@@ -647,24 +640,44 @@ def test_stable_asset_flattened_incomplete_blocks_archive(seeded):
 
 
 def test_stable_node_has_hw_false_never_shows_zero_util(stable_client):
-    """`has_hw=false` + `avg_util_pct=0` ⇒ 显示 —（0% 是假数据）。"""
-    html = stable_client.get("/hardware").text
-    assert "该节点还没有硬件采样" in html
+    """`has_hw=false` + `avg_util_pct=0` ⇒ 不显示 0%（0% 是假数据）。
+
+    断言原先打在已移除的 `/hardware` 整页上；卡矩阵模板本身仍在
+    （run_detail 内嵌用它），故改测 `/fragments/hw-matrix`，覆盖不丢。
+    """
+    html = stable_client.get("/fragments/hw-matrix").text
+    assert "暂无硬件采样数据" in html
     assert "0.0%" not in html, "没有采样时不得显示 0.0%"
 
 
 def test_stable_node_has_hw_true_shows_value(seeded):
+    """有采样 ⇒ 卡矩阵显示真实数值（而不是空态）。
+
+    原断言打在已移除的 `/hardware` 整页上。注意两者的**取数口径不同**：
+    旧页读 `list_nodes` 里的 `avg_util_pct`；卡矩阵片段读 `hw_latest` 的**逐卡**数据
+    并自行求均值（`norm_hw_latest` 里 `avg_util_pct = _avg(cards.util_pct)`）。
+    所以这里改成喂逐卡数据，断言的仍是同一件事：**有数据就显示数值，不显示空态**。
+    """
     node = dict(STABLE_NODE_NO_HW, has_hw=True, avg_util_pct=86.5, avg_hbm_pct=84.2)
+    cards = [
+        {"card_id": i, "util_pct": 86.5, "hbm_used_pct": 84.2,
+         "temp_celsius": 47.0, "power_watts": 150.0}
+        for i in range(8)
+    ]
     data = stable_seed()
     data["list_nodes"] = [node]
+    data["list_nodes_hw_latest"] = {
+        "cp0": {"node_id": "cp0", "age_s": 1.0, "interval_s": 5.0, "cards": cards, "host": {}}
+    }
     seeded(**data)
     import app.pages as pages
 
     app = FastAPI()
     app.include_router(pages.router)
     with TestClient(app, raise_server_exceptions=False) as client:
-        html = client.get("/hardware").text
+        html = client.get("/fragments/hw-matrix").text
     pages._ENV = None
+    assert "暂无硬件采样数据" not in html, "有采样时不应显示空态"
     assert "86.5%" in html and "84.2%" in html
 
 
@@ -704,6 +717,6 @@ def test_stable_incremental_counters_normalized(seeded):
 
 
 def test_stable_zone_all_pages_render(stable_client):
-    for path in ("/", "/runs", "/runs/stable-0001", "/hardware", "/models", "/datasets"):
+    for path in ("/", "/runs", "/runs/stable-0001", "/models", "/datasets"):
         response = stable_client.get(path)
         assert response.status_code == 200, f"{path} ⇒ {response.status_code}"

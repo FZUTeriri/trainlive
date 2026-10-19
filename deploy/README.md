@@ -22,7 +22,7 @@ compose 项目名 `trainlive-prod`，独立网络，**不碰别人任何容器/�
 
 | 项 | 值 |
 |---|---|
-| 容器 | `trainlive-nginx` · `trainlive-api` · `trainlive-postgres` · `trainlive-cron` |
+| 容器 | `trainlive-nginx` · `trainlive-api` · `trainlive-postgres` · `trainlive-cron` · **`trainlive-pull`** |
 | 端口发布 | **`172.16.12.75:15001:443`**（仅 nginx 对外；api/postgres 只在内部网络） |
 | 校园网入口 | **`https://10.26.15.53:15001`**（校园 1:1 NAT，实测直通、~30 ms） |
 | 内网 / CP0 入口 | `https://172.16.12.75:15001` |
@@ -30,6 +30,7 @@ compose 项目名 `trainlive-prod`，独立网络，**不碰别人任何容器/�
 | 归档根（宿主） | `/share/users/liangzhu/trainlive-archive/`（`artifacts/ blobs/ manifests/ datasets/ backup/ logs/`） |
 | 归档根（容器内） | `/archive`（api 与 cron 挂载） |
 | 数据库 | `trainlive-postgres`，数据目录 = docker 命名卷 **`trainlive-prod_pg-data`**（根盘，**绝不放 /share**，F10） |
+| **硬件拉取** | **`trainlive-pull`**（2026-10-10 新增）：cpu75 侧**主动** ssh 到 4 节点跑 `npu-smi`，每 30 s 一轮，**与训练无关**（不训练时也采） |
 
 > ⚠️ **不要 bind `10.26.15.53`**：它不是本机地址，而是校园侧 1:1 NAT 转发到 `172.16.12.75`
 > （实测：cpu75 上监听 16000，Mac 经 `10.26.15.53:16000` 可直连）。绑它必然失败。
@@ -170,6 +171,69 @@ Python `requests` 不读系统信任库，需显式 `REQUESTS_CA_BUNDLE` / `SSL_
 docker logs trainlive-cron --tail 50          # 看历次任务
 docker compose exec cron bash /scripts/run-scheduler.sh   # 立即手工跑一轮（会进入循环，Ctrl-C 退出）
 ```
+
+## 6. 硬件主动拉取（`trainlive-pull` 容器，2026-10-10 新增）
+
+### 6.1 为什么有它
+
+原架构是**纯 push**（节点 sidecar → cpu75）。两机训练时 launch 脚本按 F16
+**只在 `NODE_RANK=0` 起 sidecar**，导致**第二台机器 8 张卡完全无记录**
+（用户报告的问题 1）。用户决策改为**由 cpu75 侧发起 pull**，且要求
+"和训练无关，不训练的时候也定时抽取"。
+
+### 6.2 拓扑（4 节点共用入口 IP，靠端口区分）
+
+| 节点 | SSH 入口 | 卡数 |
+|---|---|---|
+| cp0 | `172.16.9.20:60722` | 8 |
+| npu1 | `172.16.9.20:60622` | 8 |
+| npu5 | `172.16.9.20:60822` | 8 |
+| npu6 | `172.16.9.20:60922` | 8 |
+
+> ⚠️ 节点身份：`npu1/npu5/npu6` 的 `machine-id` 是镜像烘焙的**相同值**，
+> **禁止**用它当节点主键；一律用**显式 `node_id`**。
+
+### 6.3 专用受限密钥（**不复用人类登录密钥**）
+
+- 专用 ed25519 密钥 `trainlive-pull@cpu75`；
+- 节点 `authorized_keys` 条目**强制命令 + restrict**：
+  `restrict,command="/usr/local/bin/npu-smi info" ssh-ed25519 AAAA… trainlive-pull@cpu75`
+  → 该密钥**只能**跑 `npu-smi info`（禁止 pty/转发/agent，且请求的命令会被替换）；
+- 私钥：宿主 `/home/liangzhu/trainlive-prod/pull/pull_key`（**0600**），
+  容器内**只读**挂载到 `/run/trainlive/pull_key`；
+- **密钥不得写入文档/日志/环境变量明文**。
+
+### 6.4 运维命令
+
+```bash
+cd /home/liangzhu/trainlive-prod
+
+docker compose logs --tail=30 pull          # 看采集轮次（每节点一行 "pull ok ... cards=8"）
+docker compose restart pull                 # 重启采集器（不影响 api/训练）
+
+# 手工采一轮（干跑，不写库）
+docker compose run --rm --entrypoint python pull -m app.collector_pull --once --dry-run
+
+# 看节点级样本累积
+docker compose exec -T postgres psql -U trainlive -d trainlive -tAc \
+  "SELECT node_id, count(*) FROM hw_samples WHERE run_id='__node_monitor__' GROUP BY node_id;"
+```
+
+### 6.5 设计要点（易踩坑）
+
+- **节点级样本需要"宿主 run"**：`hw_samples.run_id` 有**外键 → `runs`**，
+  所以"不训练时也采"不能写裸哨兵值。用一个固定伪 run
+  `run_id='__node_monitor__'`（`project` 同名，列表页可按 project 过滤排除）。
+  好在节点级硬件的取数 `list_nodes_hw_latest()`（`GET /api/v1/nodes/hw/latest`）**不按 run 过滤**，所以照样可见。
+- **健康检查必须自己写**：本服务复用 `local/trainlive-api:0.1.0` 镜像，
+  会**继承**镜像里的 `/healthz` HTTP 检查，但它**不监听任何端口** → 恒为 `unhealthy`。
+  compose 里已覆盖为"查 `/proc` 里有没有 `collector_pull` 进程"
+  （`python:3.12-slim` **没有** `pgrep`/`ps`，只能用纯 Python 读 `/proc/*/cmdline`）。
+- **需要 `frontend` 网络**：`backend` 是 `internal`（无出网），
+  要到 `172.16.9.20` 必须同时挂 `frontend`。
+- **采集语义**：只采 **T1**（`npu-smi info`：功耗/温度/HBM/健康）。
+  `util_pct` 为 `null`（T1 拿不到真实利用率）—— 遵守红线 **不用 0 冒充**。
+  一轮约 22 s（4 节点**顺序** ssh，单节点 4.5–12.6 s），间隔 30 s。
 
 ## 7. 容量与落盘（F10）
 

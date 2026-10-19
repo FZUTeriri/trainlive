@@ -5,7 +5,8 @@
  *   - 一次 init，多次 setOption 合并更新 ⇒ 增量轮询**不重画、不闪烁**；
  *   - `connectNulls:false`：缺口处曲线**断开**，绝不插值；
  *   - val 缺失时不创建任何 val 系列（不画 0 线、不画空线）；
- *   - 三张图用 `echarts.connect` 联动缩放，共享同一 step 轴；
+ *   - 四张图用 `echarts.connect` 联动缩放，共享同一 step 轴；
+ *   - **尺寸自适应容器宽高**（ResizeObserver + 防抖 + 尺寸去重），不再只依赖 window.resize；
  *   - 工具箱的 `dataZoom` 提供**框选缩放**；`yAxis.type` 可切 log（存在非正值时拒绝切换并说明原因）；
  *   - 单图超过 4000 点时拒绝渲染并提示缩小范围（docs/02 §5.4）。
  */
@@ -150,18 +151,69 @@
         mountCount: 0,
         setOptionCalls: 0,
         appendCalls: 0,
-        refused: false
+        refused: false,
+        lastWidth: 0,
+        lastHeight: 0
       };
       registry[id].chart.group = group;
       if (!connected) {
-        // 缩放联动：三张图同一 step 轴，框选一张其余跟随
+        // 缩放联动：四张图同一 step 轴，框选一张其余跟随
         connected = true;
         root.addEventListener('load', function () { root.echarts.connect(group); });
         setTimeout(function () { root.echarts.connect(group); }, 0);
       }
-      root.addEventListener('resize', function () { registry[id].chart.resize(); });
+      observeSize(entry);
     }
     return entry;
+  }
+
+  /**
+   * 尺寸自适应（bug 修复）：ECharts **不会**自己跟随容器尺寸变化。
+   *
+   * 原实现只监听 `window.resize`，且监听器注册在 `if (!entry)` 分支里、
+   * 用闭包里的 `id` 取 registry —— 对同一图表反复挂载是安全的，但有两个缺陷：
+   *   1) 容器本身变宽（侧栏折叠、grid 从 1 列变 2 列、父容器宽度变化）**不触发** window.resize；
+   *   2) 首次 init 时容器若尚未布局完成（宽 0），ECharts 会按 0 宽初始化，之后永不纠正。
+   * 这里改用 `ResizeObserver` 观测**容器自身**，并在尺寸真正变化时才 resize（防抖 + 去重），
+   * 避免"每帧 resize"导致的抖动。不支持 ResizeObserver 的老浏览器回落到 window.resize。
+   */
+  function observeSize(entry) {
+    var el = entry.el;
+    var pending = null;
+
+    function applySize() {
+      pending = null;
+      var w = el.clientWidth;
+      var h = el.clientHeight;
+      if (!w || !h) return;                      // 尚未布局完成（如 display:none）→ 等下次
+      if (w === entry.lastWidth && h === entry.lastHeight) return;  // 尺寸未变 → 不做无谓 resize
+      entry.lastWidth = w;
+      entry.lastHeight = h;
+      entry.chart.resize({ width: w, height: h });
+    }
+
+    function schedule() {
+      if (pending) return;                        // 防抖：一帧内多次回调只做一次
+      pending = root.requestAnimationFrame
+        ? root.requestAnimationFrame(applySize)
+        : setTimeout(applySize, 16);
+    }
+
+    entry.scheduleResize = schedule;
+    entry.applyResize = applySize;
+
+    if (typeof root.ResizeObserver === 'function') {
+      entry.observer = new root.ResizeObserver(schedule);
+      entry.observer.observe(el);
+    }
+    // 兜底：window resize 仍监听（ResizeObserver 不覆盖"窗口缩放但容器尺寸不变"之外的场景无影响，
+    // 但老浏览器没有 RO，必须留这条路径）
+    if (!entry.windowListener) {
+      entry.windowListener = function () { schedule(); };
+      root.addEventListener('resize', entry.windowListener);
+    }
+    // 首屏：容器可能刚插入 DOM，下一帧再校正一次（解决 0 宽初始化）
+    schedule();
   }
 
   /**
@@ -256,6 +308,31 @@
   TL.isLog = function (elId) {
     var entry = registry[elId];
     return !!(entry && entry.log);
+  };
+
+  /**
+   * 强制所有图表按当前容器尺寸重排。
+   * 用于 htmx 换片段 / 侧栏折叠 / 窗口从隐藏恢复等**容器尺寸变了但不触发 RO**的场景。
+   */
+  TL.resizeAll = function () {
+    Object.keys(registry).forEach(function (key) {
+      var entry = registry[key];
+      if (entry && entry.applyResize) entry.applyResize();
+    });
+  };
+
+  /** 单个图表重排（同 resizeAll，指定 id）。 */
+  TL.resize = function (elId) {
+    var entry = registry[elId];
+    if (entry && entry.applyResize) entry.applyResize();
+  };
+
+  /** 供测试：返回某图记录的容器尺寸（证明"随容器变化"而不是随窗口）。 */
+  TL.size = function (elId) {
+    var entry = registry[elId];
+    if (!entry) return null;
+    return { width: entry.lastWidth, height: entry.lastHeight,
+             canvasWidth: entry.chart.getWidth(), canvasHeight: entry.chart.getHeight() };
   };
 
   /** 供测试/排障：证明"只追加、不重建"。 */

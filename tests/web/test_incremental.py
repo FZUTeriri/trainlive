@@ -123,6 +123,53 @@ def test_charts_update_in_place_without_reinit():
     assert evidence["points_after_two_polls"] == 5
 
 
+def test_charts_resize_with_container_and_fourth_metric():
+    """bug 修复回归：曲线**随容器**自适应 + 第 4 个指标 val/loss 独立成图。
+
+    用户报告："所有的四个训练曲线应该可以自适应窗口宽度，现在它还不能自适应窗口宽度"。
+    这里证明：容器自身变宽（不触发 window.resize）时 ECharts 也跟随；
+    且 val 无数据时**不创建系列**（不画空线/0 线），迟到 val 点可新建系列。
+    """
+    proc = _run_node("js_charts_resize_test.js", str(WEB_DIR / "static" / "js" / "charts.js"))
+    assert proc.returncode == 0, f"Node 断言失败：\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    body = json.loads(proc.stdout)
+    assert body["ok"] is True, body["failures"]
+    evidence = body["evidence"]
+    assert evidence["loss_size"]["canvasWidth"] == 1024, \
+        "容器变宽后 canvas 未跟随（尺寸自适应未生效）"
+    assert evidence["lr_size"]["canvasWidth"] == 1500, "各图应各自独立自适应"
+    assert evidence["resize_observer_count"] >= 4, "应给每张图挂 ResizeObserver"
+    assert evidence["val_empty_series"] == 0, "val 无数据时不得创建系列（不画空线/0 线）"
+    assert evidence["late_val_points"] == 1, "迟到的首个 val 点应能新建系列"
+    assert evidence["val_points"] == 2
+
+
+def test_run_detail_has_four_metric_charts(pages_module):
+    """模板断言：训练页必须有 **4 张**曲线图，且 val/loss 是独立第 4 张。"""
+    text = (pages_module.TEMPLATES_DIR / "pages" / "run_detail.html").read_text(encoding="utf-8")
+    for el_id in ("tl-chart-loss", "tl-chart-val", "tl-chart-lr", "tl-chart-grad"):
+        assert el_id in text, f"缺少图表容器 {el_id}"
+    # val/loss 必须自己成图，而不是和 train/loss 挤在同一张
+    assert 'id="tl-chart-loss" data-tl-chart="loss" data-tl-series="train/loss"' in text, \
+        "loss 图不应再同时承载 val/loss"
+    assert 'id="tl-chart-val" data-tl-chart="val_loss" data-tl-series="val/loss"' in text, \
+        "val/loss 必须是独立的第 4 张图"
+    # 无 val 数据时的占位（契约：不画 0、不画空线）
+    assert "chart-inactive" in text and "chart-empty" in text
+
+
+def test_app_js_wires_fourth_chart_controls(pages_module):
+    """bug 修复回归：对数轴/重置缩放的映射必须覆盖第 4 张图。
+
+    原实现把 `{loss, lr, grad_norm}` **硬编码**在 app.js 里，
+    新增第 4 张图会让它的两个按钮**静默失效**（点了没反应）。
+    """
+    text = (pages_module.STATIC_DIR / "js" / "app.js").read_text(encoding="utf-8")
+    assert "val_loss" in text, "app.js 未把 val_loss 映射到图表元素 ⇒ 第 4 张图的按钮会失效"
+    assert "tl-chart-val" in text, "app.js 未引用第 4 张图的元素 id"
+    assert "CHART_EL" in text, "应使用集中映射表，避免再次硬编码漏图"
+
+
 # --------------------------------------------------------------------------- #
 # 轮询策略的静态约束（契约 §4/§5.3：2 s 轮询、无 SSE）
 # --------------------------------------------------------------------------- #

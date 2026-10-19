@@ -41,7 +41,6 @@ PAGES = [
     "/",
     "/runs",
     "/runs/min-smoke-0001",
-    "/hardware",
     "/models",
     "/datasets",
 ]
@@ -427,7 +426,6 @@ def test_engine_uses_forgiving_undefined(pages_module):
         "pages/overview.html",
         "pages/runs.html",
         "pages/run_detail.html",
-        "pages/hardware.html",
         "pages/models.html",
         "pages/datasets.html",
         "pages/dataset_detail.html",

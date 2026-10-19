@@ -163,10 +163,11 @@ class TestAicoreSourceLive(unittest.TestCase):
                             f"Q6 未给字段级来源/新鲜度标注（无法溯源 T1/T2）: run={rid}")
         procs.dump_json("item18-q6-latest.json", ev)
 
-    def test_hardware_page_labels_source(self):
-        r = live.get_json("/hardware")
-        procs.dump("item18-hardware.html", r.text[:400000])
-        self.assertEqual(200, r.status, f"/hardware 非 200: {r.status}")
+    def test_hw_matrix_labels_source(self):
+        # 原 `/hardware` 整页已移除（2026-10-16）；判据改打在仍存在的卡矩阵片段上。
+        r = live.get_json("/fragments/hw-matrix")
+        procs.dump("item18-hw-matrix.html", r.text[:400000])
+        self.assertEqual(200, r.status, f"/fragments/hw-matrix 非 200: {r.status}")
         html = r.text
         # 允许"T1/T2/来源/采集通道"等任一溯源标注
         marks = [k for k in ("T2", "T1", "来源", "采集通道", "watch", "freshness", "新鲜度")

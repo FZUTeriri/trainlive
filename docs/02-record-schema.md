@@ -1190,13 +1190,20 @@ VAL_RE = re.compile(r"validation after iteration\s+(?P<iter>\d+).*?validation lo
 /                       → 重定向到 /runs
 /runs                   P0 运行总览（列表 + 过滤器 + 关键状态）
 /runs/{run_id}          P1 运行详情（实时）  ── Tab: 概览 | 指标 | 硬件 | 配置 | 事件 | 资产 | 数据
-/hardware               P2 硬件监控总览（所有节点 × 所有卡，实时）
-/hardware/{node_id}     P2b 单节点 8 卡详情（热力 + 时序）
+/hardware               P2 硬件监控总览（所有节点 × 所有卡，实时）—— 见下方变更说明
+/hardware/{node_id}     P2b 单节点 8 卡详情（热力 + 时序）—— 见下方变更说明
 /models                 P3 模型归档（资产列表 + 一键存档 + 作业进度）
 /datasets               P4 数据集（分条目 + 元信息）
 /datasets/{dataset_id}  P4b 数据集详情（元信息 + 文件清单 + YAML/JSON 只读高亮查看器）
 /settings               P5 系统信息（只读：节点/采集间隔/保留策略/服务版本）
 ```
+
+> ⚠️ **变更（2026-10-16）**：`/hardware`、`/hardware/{node_id}` 这两个 **trainlive 路由已删除**
+> （连同 `pages/hardware.html` 模板）。现在 `https://10.26.15.53:15001/hardware` 由 nginx
+> `location /hardware/` **反向代理**到宿主机原生的 NPU 监控看板
+> （`npu-mon.service`，`:8095`），页面内容就是那个看板：**集群节点级**硬件（18 节点 / 144 卡）。
+> 单次训练的硬件视图仍在 `run_detail` 页的 `#hardware` 区块（复用
+> `fragments/hw_matrix.html` 与 `GET /api/v1/nodes/hw/latest`）。
 
 第一版（v1）**只做只读展示**，唯一写操作是"一键存档"与"登记条目"（§5.5）。
 

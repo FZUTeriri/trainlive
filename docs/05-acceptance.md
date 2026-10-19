@@ -173,7 +173,9 @@ P1（api + postgres）尚未接入 `/home/liangzhu/trainlive-prod`（当前仅 `
 
 **怎么测**：`tests/e2e/test_05_varlen.py`
 造 2 个节点（8 卡 + 4 卡）各 3 次采样 → 断言三处：① 存储 `json_array_length(cards)` = 8 / 4；
-② `Q6 /hw/latest`、`Q14 /nodes/{id}/hw` 卡集合分别 `0..7` / `0..3`；③ `/hardware` 页面同时出现两节点。
+② `Q6 /hw/latest`、`Q14 /nodes/{id}/hw` 卡集合分别 `0..7` / `0..3`；③ 卡矩阵片段
+`GET /fragments/hw-matrix` 同时出现两节点（原判据打在 `/hardware` 整页上；该页已于 2026-10-16
+随「硬件页改为反代 NPU 看板」一并删除，故判据改测仍存在的片段）。
 另附**静态扫描**（`range(8)`、写死 `0..7` 列表、`npu_count = 8` 等）作为人工复核线索。
 
 **未验证原因**：服务端 503。

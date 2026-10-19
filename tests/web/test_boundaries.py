@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import re
 
-PAGES = ["/", "/runs", "/runs/01J8ZQ7K3M9WQ2V0", "/hardware", "/models", "/datasets"]
+PAGES = ["/", "/runs", "/runs/01J8ZQ7K3M9WQ2V0", "/models", "/datasets"]
 
 
 # --------------------------------------------------------------------------- #
@@ -55,7 +55,6 @@ def test_expected_routes_exist(pages_module):
         "/",
         "/runs",
         "/runs/{run_id}",
-        "/hardware",
         "/models",
         "/datasets",
         "/datasets/{dataset_id}",

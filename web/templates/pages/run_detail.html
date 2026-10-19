@@ -25,7 +25,7 @@
       {% if run.config_sha256 %}<span>配置指纹 <span class="mono">{{ run.config_sha256 | short_hash(12) }}</span></span>{% endif %}
     </div>
     <div class="runhead-actions">
-      <a class="btn btn-ghost" href="/hardware?node={{ run.nodes[0].node_id if run.nodes else '' }}">硬件监控</a>
+      <a class="btn btn-ghost" href="/hardware/">硬件监控</a>
       <a class="btn btn-ghost" href="#assets">产物与归档</a>
       <span class="live-flag" data-tl-live-flag title="每 2 s 增量轮询；页面隐藏时降频到 30 s">
         <span class="dot-sm hl-green"></span>实时
@@ -49,7 +49,7 @@
     <div class="kpi">
       <div class="kpi-label">{% if val_series %}最新 val/loss{% else %}验证 loss{% endif %}</div>
       {% if val_series %}
-        <div class="kpi-value num">{{ val_series[0].last_value | fmt_num(4) }}</div>
+        <div class="kpi-value num" data-tl-kpi="val">{{ val_series[0].last_value | fmt_num(4) }}</div>
         <div class="kpi-sub muted">
           {{ val_series[0].count }} 个验证点
           {% if run.best_val_loss is not none %}· 最优 {{ run.best_val_loss | fmt_num(4) }}{% endif %}
@@ -149,13 +149,38 @@
     <div class="charts">
       <div class="chartbox">
         <header>
-          <span>loss（train{% if metrics.val_available %} / val{% endif %}）</span>
+          <span>loss（train）</span>
           <span class="chartctl">
             <button class="btn btn-xs" type="button" data-tl-log-toggle="loss" title="切换 Y 轴线性/对数">对数轴</button>
             <button class="btn btn-xs btn-ghost" type="button" data-tl-chart-reset="loss">重置缩放</button>
           </span>
         </header>
-        <div class="chart" id="tl-chart-loss" data-tl-chart="loss" data-tl-series="train/loss,val/loss"></div>
+        <div class="chart" id="tl-chart-loss" data-tl-chart="loss" data-tl-series="train/loss"></div>
+      </div>
+      <div class="chartbox">
+        <header>
+          <span>验证 loss（val/loss）</span>
+          <span class="chartctl">
+            <button class="btn btn-xs" type="button" data-tl-log-toggle="val_loss" title="切换 Y 轴线性/对数">对数轴</button>
+            <button class="btn btn-xs btn-ghost" type="button" data-tl-chart-reset="val_loss">重置缩放</button>
+          </span>
+        </header>
+        {# 第 4 个指标：val/loss 独立成图。无 val 数据时按契约"未启用验证"，不画 0、不画空线 #}
+        {% if metrics.val_available %}
+          <div class="chart" id="tl-chart-val" data-tl-chart="val_loss" data-tl-series="val/loss"></div>
+        {% else %}
+          <div class="chart chart-inactive" id="tl-chart-val" data-tl-chart="val_loss" data-tl-series="val/loss"
+               data-tl-empty="{{ val_state.title }}">
+            <div class="chart-empty muted">
+              {{ val_state.title }}
+              {% if val_state.kind == 'disabled' %}
+                <span class="small">（val_interval={{ run.val_interval | fmt_num(0) }}，配置关闭）</span>
+              {% elif val_state.kind == 'enabled_no_data' %}
+                <span class="small">（已启用，还没到第一个验证 step）</span>
+              {% endif %}
+            </div>
+          </div>
+        {% endif %}
       </div>
       <div class="chartbox">
         <header>
@@ -198,7 +223,7 @@
   <div class="sec-head">
     <h2>硬件快照</h2>
     <span class="muted small">逐卡最新采样 · 卡数按实际数据渲染（不假设 8 卡）· 三级通道的新鲜度分开显示（F3 v1.1）</span>
-    <a class="btn btn-ghost" href="/hardware{% if run.nodes %}?node={{ run.nodes[0].node_id }}{% endif %}">完整硬件监控 →</a>
+    <a class="btn btn-ghost" href="/hardware/">完整硬件监控 →</a>
   </div>
   {% if hw_latest.has_data %}
     {% include "fragments/hw_matrix.html" with context %}

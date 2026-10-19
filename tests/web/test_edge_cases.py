@@ -29,7 +29,7 @@ def _embedded_json(html: str, element_id: str):
 
 def test_pages_render_when_store_is_empty(empty_client):
     """store 什么都没实现（= 首次部署 / 服务端未就绪）：页面仍然 200 且有引导。"""
-    for path in ("/", "/runs", "/hardware", "/models", "/datasets"):
+    for path in ("/", "/runs", "/models", "/datasets"):
         response = empty_client.get(path)
         assert response.status_code == 200, path
         assert "取数失败" in response.text, f"{path} 应显式提示取数失败而不是静默空白"
@@ -42,10 +42,10 @@ def test_overview_empty_state_guides_next_step(empty_client):
     assert "复制命令" in html
 
 
-def test_hardware_empty_state_explains_why(empty_client):
-    html = empty_client.get("/hardware").text
-    assert "还没有任何节点" in html or "暂无硬件采样数据" in html
-    assert "tlive-node-add" in html
+def test_hw_matrix_empty_state_explains_why(empty_client):
+    """硬件矩阵的空态提示。原 `/hardware` 整页已移除（2026-10-16），改测卡矩阵片段。"""
+    html = empty_client.get("/fragments/hw-matrix").text
+    assert "暂无硬件采样数据" in html
 
 
 def test_models_and_datasets_empty_states(empty_client):
@@ -72,7 +72,7 @@ def test_store_failure_is_reported_not_hidden(client, fake_store):
 def test_null_card_fields_show_dash_not_zero(client, fake_store):
     fake_store.returns("list_nodes_hw_latest", make_hw_latest(8, null_fields=True))
     fake_store.returns("get_run_hw_latest", make_hw_latest(8, null_fields=True))
-    html = client.get("/hardware").text
+    html = client.get("/fragments/hw-matrix").text
     assert "功耗 —" in html, "null 功耗必须显示 —"
     assert "功耗 0W" not in html and "功耗 0.0W" not in html
     assert "AICore —" in html or "AICore 88%" in html
@@ -100,7 +100,7 @@ def test_all_null_card_shows_dashes_and_none_style(client, fake_store):
     ]
     payload = {"cp0": {"node_id": "cp0", "age_s": None, "interval_s": None, "partial": True, "cards": blank, "host": {}}}
     fake_store.returns("list_nodes_hw_latest", payload)
-    html = client.get("/hardware").text
+    html = client.get("/fragments/hw-matrix").text
     assert "cc-none" in html
     assert "卡 0" in html
     # 所有读数都是 —，且没有假装成 0
@@ -134,7 +134,7 @@ def test_four_card_node_renders_exactly_four_cells(client, fake_store):
     fake_store.returns("get_run_hw", make_hw_series(card_count=4))
     fake_store.returns("get_run_system", {"latest": {"node_id": "qwen6", "accelerator": {"model": "Ascend 910B4", "count": 4}, "host": {}, "software": {}}})
 
-    hardware = client.get("/hardware").text
+    hardware = client.get("/fragments/hw-matrix").text
     assert hardware.count("data-card-id=") == 4
     assert 'data-card-count="4"' in hardware
     assert 'data-card-count="8"' not in hardware
@@ -146,7 +146,7 @@ def test_four_card_node_renders_exactly_four_cells(client, fake_store):
 
 
 def test_eight_card_node_renders_exactly_eight_cells(client):
-    html = client.get("/hardware").text
+    html = client.get("/fragments/hw-matrix").text
     assert html.count("data-card-id=") == 8
     assert 'data-card-count="8"' in html
     assert "1 节点 × 8 卡" in client.get("/runs/01J8ZQ7K3M9WQ2V0").text
@@ -162,7 +162,7 @@ def test_two_nodes_one_eight_one_four(client, fake_store):
             "qwen6": {**make_hw_latest(4)["cp0"], "node_id": "qwen6"},
         },
     )
-    html = client.get("/hardware").text
+    html = client.get("/fragments/hw-matrix").text
     assert html.count("data-card-id=") == 12
     assert 'data-card-count="8"' in html and 'data-card-count="4"' in html
 
@@ -300,7 +300,8 @@ def test_metric_freshness_uses_series_timestamps(client, fake_store):
             "gaps": [],
         },
     )
-    html = client.get("/hardware").text
+    # 卡矩阵片段需要在 query 里带 run_id 才会去取时序点（Q5），新鲜度正是从时序点 ts 算的
+    html = client.get("/fragments/hw-matrix?run_id=01J8ZQ7K3M9WQ2V0").text
     assert "30 秒前" in html, "利用率的新鲜度应来自时序点（30 秒前）"
     assert "fresh-stale" in html, "2 h 未更新的 T3 字段应标记为过期"
     assert "2 小时前" in html, "长龄应显示成人话（不被格式化成 7,200.0 s）"

@@ -75,14 +75,22 @@
   }
 
   // ---------------------------------------------------------------- 图表控件
+  // 键 → 元素 id。**新增图表只需加一行**（原来硬编码 3 张图，加第 4 张会静默失效）
+  var CHART_EL = {
+    loss: 'tl-chart-loss',
+    val_loss: 'tl-chart-val',
+    lr: 'tl-chart-lr',
+    grad_norm: 'tl-chart-grad'
+  };
+
   function wireChartControls(rootNode) {
     var scope = rootNode || document;
     scope.querySelectorAll('[data-tl-log-toggle]').forEach(function (button) {
       if (button.getAttribute('data-tl-wired') === '1') return;
       button.setAttribute('data-tl-wired', '1');
       button.addEventListener('click', function () {
-        var key = button.getAttribute('data-tl-log-toggle');
-        var elId = { loss: 'tl-chart-loss', lr: 'tl-chart-lr', grad_norm: 'tl-chart-grad' }[key];
+        var byteKey = button.getAttribute('data-tl-log-toggle');
+        var elId = CHART_EL[byteKey];
         if (!elId) return;
         var next = !window.TLChart.isLog(elId);
         var applied = window.TLChart.setLog(elId, next);
@@ -94,7 +102,7 @@
       button.setAttribute('data-tl-wired', '1');
       button.addEventListener('click', function () {
         var key = button.getAttribute('data-tl-chart-reset');
-        var elId = { loss: 'tl-chart-loss', lr: 'tl-chart-lr', grad_norm: 'tl-chart-grad' }[key];
+        var elId = CHART_EL[key];
         if (elId) window.TLChart.resetZoom(elId);
       });
     });

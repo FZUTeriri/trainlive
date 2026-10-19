@@ -108,16 +108,22 @@ app.include_router(pages.router)
 | `GET /` | `pages/overview.html` | `projects`, `active_runs`, `recent_runs`, `nodes`, `archive_usage`, `stats` |
 | `GET /runs` | `pages/runs.html` | `runs`, `next_cursor`, `filters`, `projects` |
 | `GET /runs/{run_id}` | `pages/run_detail.html` | `run`, `metrics`, `events`, `hw_latest`, `system`, `config_raw`, `assets` |
-| `GET /hardware` | `pages/hardware.html` | `nodes`, `hw_latest`, `selected_node`, `hw_series`, `gaps` |
 | `GET /models` | `pages/models.html` | `assets`, `archive_jobs`, `archive_usage`, `filters` |
 | `GET /datasets` | `pages/datasets.html` | `datasets`, `next_cursor`, `filters` |
 | `GET /datasets/{dataset_id}` | `pages/dataset_detail.html` | `dataset`, `files`, `files_available`, `meta_preview` |
+
+> ⚠️ **变更（2026-10-16）**：`GET /hardware`、`GET /hardware/{node_id}` 与 `pages/hardware.html`
+> **已从本应用删除**。trainlive 顶栏「硬件」页改由 nginx `location /hardware/` **反向代理**到
+> 宿主机原生的 NPU 监控看板（`http://172.16.12.75:8095`，见 `deploy/config/nginx.conf`），
+> URL 与 Basic Auth 均不变（`/hardware` 301 → `/hardware/`）。卡矩阵模板
+> `fragments/hw_matrix.html` 与片段路由 `GET /fragments/hw-matrix` **保留**
+> （`run_detail` 内嵌使用），节点级硬件数据仍走 `GET /api/v1/nodes/hw/latest`。
 
 **HTMX 片段**（供轮询局部刷新，全部 `web/templates/fragments/`）：
 `run_cards.html`、`run_metrics.html`（返回 JSON 由前端 ECharts 渲染）、`hw_matrix.html`、
 `event_list.html`、`asset_table.html`、`archive_job_row.html`。
 
-**实时刷新**：`run_detail` 与 `hardware` 页面用 HTMX 每 **2 s** 轮询
+**实时刷新**：`run_detail` 页面用 HTMX 每 **2 s** 轮询
 `GET /api/v1/runs/{run_id}/incremental?since_seq=N`（契约见 §5-Q9），只更新变化部分。
 **不用 SSE**（4 worker 下每连接占一个 worker）。
 

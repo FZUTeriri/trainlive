@@ -97,6 +97,29 @@ def _ms(value: Any) -> int | None:
     return None if value is None else int(value)
 
 
+# 终态：run 已结束，**时长必须冻结**（不再随 now() 增长）
+TERMINAL_STATUSES = ("finished", "failed", "aborted")
+
+
+def duration_anchor_ms(row: dict, *, now: int | None = None) -> int:
+    """时长计算的**终点时刻**（毫秒）。
+
+    关键修复（时长冻结 bug）：终态 run 即使 `finished_at_ms` 缺失（客户端崩溃、
+    finish 记录丢失等），也**绝不能**回落到 `now()` —— 否则列表页每次刷新时长都在涨。
+    此时退化为「最后一次心跳」，仍取不到才用 `started_at_ms`（时长 = 0）。
+
+    非终态（running/stale/未知）保持原语义：用 `now()` 实时计算。
+    """
+    finished = row.get("finished_at_ms")
+    if finished is not None:
+        return int(finished)
+    status = row.get("status") or "running"
+    if status in TERMINAL_STATUSES:
+        # 终态但缺 finished_at_ms：冻结在最后已知时刻，绝不使用 now()
+        return int(row.get("last_heartbeat_ms") or row.get("started_at_ms") or 0)
+    return int(now if now is not None else R.now_ms())
+
+
 def run_status(row: dict, *, now: int | None = None) -> str:
     """running + 心跳超时 → stale（读取时计算，不落库、不改数据）。"""
     status = row.get("status") or "running"
@@ -211,10 +234,11 @@ def _run_brief(row: dict, *, now: int | None = None) -> dict:
         "finished_at": R.iso_from_ms(_ms(row.get("finished_at_ms"))),
         "finished_at_unix_ms": _ms(row.get("finished_at_ms")),
         "last_heartbeat_unix_ms": _ms(row.get("last_heartbeat_ms")),
-        # 模板 `| fmt_duration` 直接消费 → 恒为数值：running 时用 (now - started) 实时算
+        # 模板 `| fmt_duration` 直接消费 → 恒为数值：running 时用 (now - started) 实时算；
+        # 终态时**冻结**在 finished_at_ms（缺失则退化为最后心跳），绝不随 now() 增长
         "duration_s": _as_float(
             row.get("duration_s") if row.get("duration_s") is not None
-            else max(0, (int(row.get("finished_at_ms") or (now or R.now_ms()))
+            else max(0, (duration_anchor_ms(row, now=now)
                          - int(row.get("started_at_ms") or 0)) / 1000.0)
         ),
         # 列表页不逐 run 算 ETA（Q2 详情页给精确值）；模板 `| fmt_duration` 要求非 null
@@ -481,14 +505,26 @@ def upsert_run_register(cur, rec: dict, *, node_id: str, provisional: bool = Fal
 
 
 def touch_heartbeat(cur, run_id: str, rec: dict, *, ts_ms: int) -> None:
+    """心跳：**只对非终态 run** 推进 last_heartbeat_ms。
+
+    修复（时长冻结 bug 的连带问题）：终态 run 仍被迟到的心跳推高 last_heartbeat_ms，
+    会出现 `last_heartbeat_ms > finished_at_ms`（实测晚 417 s），让"时长/存活时间"错乱。
+    终态后心跳只更新 counters（便于观测重放），**不再改时间戳、不再改 last_step**。
+    """
     counters = rec.get("counters") or {}
     progress = rec.get("progress") or {}
     cur.execute(
         """UPDATE runs SET
-               last_heartbeat_ms = %s,
+               last_heartbeat_ms = CASE
+                   WHEN status IN ('finished','failed','aborted') THEN last_heartbeat_ms
+                   ELSE %s END,
                status = CASE WHEN status IN ('finished','failed','aborted') THEN status ELSE 'running' END,
-               last_step = COALESCE(%s, last_step),
-               total_steps = COALESCE(%s, total_steps),
+               last_step = CASE
+                   WHEN status IN ('finished','failed','aborted') THEN last_step
+                   ELSE COALESCE(%s, last_step) END,
+               total_steps = CASE
+                   WHEN status IN ('finished','failed','aborted') THEN total_steps
+                   ELSE COALESCE(%s, total_steps) END,
                counters = counters || %s::jsonb
            WHERE run_id = %s""",
         (ts_ms or R.now_ms(), rec.get("last_step") or progress.get("last_step"),
@@ -497,19 +533,28 @@ def touch_heartbeat(cur, run_id: str, rec: dict, *, ts_ms: int) -> None:
 
 
 def finish_run(cur, run_id: str, rec: dict, *, ts_ms: int) -> None:
+    """收尾：写终态 + **冻结时长**。
+
+    修复（时长冻结 bug）：`finished_at_ms` 现在**永不写 NULL** —— 客户端没带
+    `finished_at_unix_ms` 时用服务端 `ts_ms`/`now()` 兜底，保证终态 run 一定有时间锚点，
+    后续展示与排序都不会再回落到 `now()`。
+    若客户端带了 `duration_s`，以客户端为准（它更接近训练真实耗时）。
+    """
     finished = int(rec.get("finished_at_unix_ms") or ts_ms or R.now_ms())
+    # 终态兜底：status 为空时保守记为 failed（与既有语义一致：异常收尾不是成功）
+    status = rec.get("status") or "failed"
     cur.execute(
         """UPDATE runs SET
                status = %s,
                finished_at_ms = %s,
-               duration_s = COALESCE(%s, duration_s),
+               duration_s = COALESCE(%s, duration_s, GREATEST(0, (%s - started_at_ms)/1000.0)),
                final = COALESCE(%s, final),
                summary = COALESCE(%s, summary),
                counters = counters || %s::jsonb,
                finish_count = finish_count + 1,
                last_heartbeat_ms = GREATEST(COALESCE(last_heartbeat_ms, 0), %s)
            WHERE run_id = %s""",
-        (rec["status"], finished, rec.get("duration_s"),
+        (status, finished, rec.get("duration_s"), finished,
          Jsonb(rec["final"]) if rec.get("final") else None,
          Jsonb(rec["summary"]) if rec.get("summary") else None,
          Jsonb(rec.get("counters") or {}), finished, run_id),
@@ -1117,8 +1162,16 @@ _SORT_COLUMNS = {
     "started_at_ms": "r.started_at_ms",
     "loss": "COALESCE(r.last_loss, -1e308)",
     "last_loss": "COALESCE(r.last_loss, -1e308)",
-    "duration": "COALESCE(r.duration_s, (COALESCE(r.finished_at_ms, %(now)s) - r.started_at_ms)/1000.0)",
-    "duration_s": "COALESCE(r.duration_s, (COALESCE(r.finished_at_ms, %(now)s) - r.started_at_ms)/1000.0)",
+    # 时长排序必须与 `_run_brief.duration_s` **同一口径**：
+    # 终态缺失 finished_at_ms 时冻结在最后心跳，绝不落到 %(now)s（否则排序随刷新抖动）
+    "duration": ("COALESCE(r.duration_s, "
+                 "(CASE WHEN r.status IN ('finished','failed','aborted') "
+                 "THEN COALESCE(r.finished_at_ms, r.last_heartbeat_ms, r.started_at_ms) "
+                 "ELSE COALESCE(r.finished_at_ms, %(now)s) END - r.started_at_ms)/1000.0)"),
+    "duration_s": ("COALESCE(r.duration_s, "
+                   "(CASE WHEN r.status IN ('finished','failed','aborted') "
+                   "THEN COALESCE(r.finished_at_ms, r.last_heartbeat_ms, r.started_at_ms) "
+                   "ELSE COALESCE(r.finished_at_ms, %(now)s) END - r.started_at_ms)/1000.0)"),
     "last_step": "COALESCE(r.last_step, 0)",
     "run_name": "r.run_name",
     "size": "r.started_at_ms",
@@ -1210,8 +1263,9 @@ def _cursor_key(row: dict, sort_key: str) -> Any:
     if "duration_s" in sort_key:
         duration = row.get("duration_s")
         if duration is None:
-            finished = row.get("finished_at_ms") or R.now_ms()
-            duration = (int(finished) - int(row["started_at_ms"])) / 1000.0
+            # 与 _SORT_COLUMNS / _run_brief 同口径：终态冻结，非终态才用 now()
+            finished = duration_anchor_ms(row)
+            duration = max(0.0, (int(finished) - int(row["started_at_ms"])) / 1000.0)
         return float(duration)
     if "last_step" in sort_key:
         return int(row.get("last_step") or 0)

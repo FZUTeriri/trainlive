@@ -38,6 +38,10 @@ services:
         condition: service_healthy
     ports:
       - "172.16.12.75:15001:443"
+      # VPN/WireGuard 入口，与 mlflow（10.13.13.2:15000）对齐。
+      # 不加这条 → 从 VPN 侧访问 https://10.13.13.2:15001/hardware 会**连接被拒**
+      # （nginx 只 bound 在 172.16.12.75，校园网侧靠 NAT 才通）。
+      - "10.13.13.2:15001:443"
     volumes:
       - ./config/nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - ./certs/server.crt:/etc/nginx/tls/server.crt:ro
@@ -144,6 +148,54 @@ services:
     cpus: 1
     networks:
       - backend
+
+  pull:
+    # ===== cpu75 侧**主动拉取** NPU 硬件（用户方案 B）=====
+    # 原纯 push 架构下，两机训练只有 rank0 上报 → 第二台机器 8 卡无记录（用户问题 1）。
+    # 本服务与训练**完全解耦**：训练中/不训练都定时 ssh 到 4 个节点跑 npu-smi。
+    # 复用 api 镜像（含 python + client 采集器 + openssh-client），**不是**新镜像。
+    image: local/trainlive-api:0.1.0
+    container_name: trainlive-pull
+    restart: unless-stopped
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TRAINLIVE_LOG_LEVEL: INFO
+      TRAINLIVE_DB_HOST: trainlive-postgres
+      TRAINLIVE_DB_NAME: trainlive
+      TRAINLIVE_DB_USER: trainlive
+      TRAINLIVE_PULL_INTERVAL_S: "30"          # 4 节点顺序 ssh，一轮 ~22s，30s 留余量
+      TRAINLIVE_PULL_TIMEOUT_S: "20"
+      TRAINLIVE_PULL_SSH_USER: root
+      TRAINLIVE_PULL_KEY: /run/trainlive/pull_key
+      TRAINLIVE_PULL_KNOWN_HOSTS: /run/trainlive/known_hosts
+      # 4 节点共用入口 IP，**端口**才是节点区分键（实测 2026-10-10）
+      TRAINLIVE_PULL_NODES: "cp0=172.16.9.20:60722,npu1=172.16.9.20:60622,npu5=172.16.9.20:60822,npu6=172.16.9.20:60922"
+    secrets:
+      - pg_password                            # entrypoint 读成 TRAINLIVE_DB_DSN
+    volumes:
+      # 私钥**只读**挂载（宿主 0600），不进镜像层、不进环境变量明文
+      - ./pull/pull_key:/run/trainlive/pull_key:ro
+    working_dir: /app/server
+    # 注意：本服务**不用** entrypoint-api.sh 的 uvicorn，而是同一 entrypoint + 自己的命令
+    entrypoint: ["/usr/local/bin/entrypoint-api.sh"]
+    command: ["python", "-m", "app.collector_pull", "--loop"]
+    # 本服务**不监听 HTTP**，必须覆盖 api 镜像继承来的 /healthz 检查，
+    # 否则会一直显示 unhealthy（镜像级 HEALTHCHECK 会被 compose 覆盖）。
+    # 判据：常驻拉取进程仍在（slim 镜像无 pgrep/ps，用纯 Python 读 /proc）。
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import sys,pathlib;ok=any('collector_pull' in (p/'cmdline').read_bytes().decode('utf8','replace') for p in pathlib.Path('/proc').iterdir() if p.name.isdigit() and (p/'cmdline').exists());sys.exit(0 if ok else 1)\""]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    mem_limit: 256m
+    cpus: 1
+    networks:
+      - backend
+      - frontend                               # 需要出网到 172.16.9.20（backend 是 internal）
 
 secrets:
   htpasswd:

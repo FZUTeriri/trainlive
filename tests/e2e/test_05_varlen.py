@@ -126,10 +126,11 @@ class TestVarLenCardsLive(unittest.TestCase):
                     self.assertEqual({str(i) for i in range(n)}, cards,
                                      f"{node} 的卡集合应为 0..{n-1}，实际 {sorted(cards)}")
 
-    def test_hardware_page_renders_both(self):
-        r = live.get_json("/hardware")
-        procs.dump("item5-hardware.html", r.text[:400000])
-        self.assertEqual(200, r.status, f"硬件页非 200: {r.status}")
+    def test_hw_matrix_renders_both(self):
+        # 原 `/hardware` 整页已移除（2026-10-16）；判据改打在仍存在的卡矩阵片段上。
+        r = live.get_json("/fragments/hw-matrix")
+        procs.dump("item5-hw-matrix.html", r.text[:400000])
+        self.assertEqual(200, r.status, f"卡矩阵片段非 200: {r.status}")
         html = r.text
         self.assertIn(N8, html, "硬件页未出现 8 卡节点")
         self.assertIn(N4, html, "硬件页未出现 4 卡节点")

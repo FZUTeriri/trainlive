@@ -111,7 +111,8 @@ def test_node_fields_escaped(client, fake_store):
     node = make_node("cp0")
     node["hostname"] = INJECTION
     fake_store.returns("list_nodes", [node])
-    html = client.get("/hardware").text
+    # 原 `/hardware` 页已移除；节点主机名现在由总览页的节点表渲染，改测总览页。
+    html = client.get("/").text
     _assert_escaped(html, context="节点主机名")
 
 

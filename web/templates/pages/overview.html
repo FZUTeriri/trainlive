@@ -80,7 +80,7 @@
 <section class="sec">
   <div class="sec-head">
     <h2>节点</h2>
-    <a class="btn btn-ghost" href="/hardware">硬件监控 →</a>
+    <a class="btn btn-ghost" href="/hardware/">硬件监控 →</a>
   </div>
   {% if nodes %}
     <div class="tablewrap">
@@ -89,7 +89,7 @@
         <tbody>
           {% for node in nodes %}
             <tr>
-              <td><a href="/hardware?node={{ node.node_id }}">{{ node.node_id }}</a></td>
+              <td><a href="/hardware/">{{ node.node_id }}</a></td>
               <td class="mono small">{{ node.hostname | dash }}</td>
               <td>
                 {% if node.online is sameas true %}<span class="pill st-finished">在线</span>
