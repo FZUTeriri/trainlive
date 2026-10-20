@@ -251,9 +251,18 @@
     actions.appendChild(submit);
     modal.appendChild(actions);
 
-    function close() { document.body.removeChild(overlay); }
+    // 幂等关闭：弹窗被移除过（htmx 换页/重复触发）时再调不能抛错，否则会把后面的点击一起带崩。
+    function close() {
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+      document.removeEventListener('keydown', onKeydown, true);
+    }
+    function onKeydown(event) {
+      if (event.key === 'Escape' || event.key === 'Esc') close();
+    }
     cancel.addEventListener('click', close);
     overlay.addEventListener('click', function (event) { if (event.target === overlay) close(); });
+    // 遮罩会挡住整页的点击（position:fixed; inset:0），必须保证随时有一条退出通道：Esc。
+    document.addEventListener('keydown', onKeydown, true);
 
     submit.addEventListener('click', function () {
       if (deleteBox.checked && confirmInput.value.trim() !== runName) {
