@@ -67,16 +67,18 @@ NODE_LEVEL_RUN_NAME = "node-hardware-monitor"
 
 
 def ensure_node_monitor_run() -> str:
-    """确保节点监控伪 run 存在，返回其 run_id（幂等）。"""
+    """确保节点监控伪 run 存在**并刷新它的心跳**，返回其 run_id（幂等）。
+
+    实测 bug（2026-10-20）：原来这里是 DO NOTHING —— 伪 run 只在**第一次**采集时被
+    创建，之后 last_heartbeat_ms 永远停在那一刻，于是它自己变成了一条"疑似失联"的
+    幽灵 run（页面上与真实训练混在一起）。它承载 CPU75 侧 pull 采集的存活语义，
+    每次采集都应刷新心跳（与客户端 30 s 心跳同一节奏，见 docs/02 §7.5）。
+    """
     from app.db import pool
     from app.models import records as R
 
     now = R.now_ms()
     with pool.connect() as conn, conn.cursor() as cur:
-        row = cur.execute("SELECT run_id FROM runs WHERE run_id = %s",
-                          (NODE_LEVEL_RUN_ID,)).fetchone()
-        if row:
-            return NODE_LEVEL_RUN_ID
         cur.execute(
             """INSERT INTO runs (run_id, client_run_id, project, run_name, status, provisional,
                                  node_id, nodes, started_at_ms, last_heartbeat_ms, last_step,
@@ -84,7 +86,10 @@ def ensure_node_monitor_run() -> str:
                                  counters, created_at_ms)
                VALUES (%s,%s,%s,%s,'running',TRUE,NULL,'[]'::jsonb,%s,%s,0,0,
                        NULL,NULL,NULL,NULL,'{"kind":"node_monitor"}'::jsonb,'{}'::jsonb,%s)
-               ON CONFLICT (run_id) DO NOTHING""",
+               ON CONFLICT (run_id) DO UPDATE SET
+                   last_heartbeat_ms = GREATEST(COALESCE(runs.last_heartbeat_ms, 0),
+                                                EXCLUDED.last_heartbeat_ms),
+                   status = 'running'""",
             (NODE_LEVEL_RUN_ID, NODE_LEVEL_RUN_ID, NODE_LEVEL_PROJECT,
              NODE_LEVEL_RUN_NAME, now, now, now),
         )

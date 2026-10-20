@@ -1188,10 +1188,18 @@ def list_runs(*, project: str | Sequence[str] | None = None, status: str | None 
     direction = "ASC" if str(order).lower() == "asc" else "DESC"
     where: list[str] = []
     params: dict[str, Any] = {"limit": limit + 1, "now": R.now_ms()}
+    projects: list[str] = []
     if project:
         projects = [project] if isinstance(project, str) else list(project)
         where.append("r.project = ANY(%(projects)s::text[])")
         params["projects"] = projects
+    # 内部哨兵 project（节点级硬件采集的宿主 run，见 collector_pull.NODE_LEVEL_PROJECT）
+    # 不是训练任务 —— 默认不出现在任何 run 列表里（否则页面会出现"不存在的任务"）。
+    # 显式点名要它时（project=["__node_monitor__"]，排查用）才放行。
+    hidden = [p for p in settings.hidden_projects() if p not in projects]
+    if hidden:
+        where.append("r.project <> ALL(%(hidden_projects)s::text[])")
+        params["hidden_projects"] = hidden
     if status:
         if status == "stale":
             where.append("r.status = 'running' AND "
@@ -2238,10 +2246,15 @@ def list_models(*, family: str | None = None, project: str | None = None) -> dic
 
 
 def list_projects() -> list[dict]:
+    """项目清单（含 run 数与最后活动）。内部哨兵 project 不出现在这里（见 settings.hidden_projects）。"""
+    hidden = settings.hidden_projects()
     with pool.connect() as conn, conn.cursor() as cur:
         rows = cur.execute(
             """SELECT project, count(*) AS run_count, max(started_at_ms) AS last_ms
-               FROM runs GROUP BY project ORDER BY last_ms DESC NULLS LAST"""
+               FROM runs
+               WHERE project <> ALL(%(hidden_projects)s::text[])
+               GROUP BY project ORDER BY last_ms DESC NULLS LAST""",
+            {"hidden_projects": hidden},
         ).fetchall()
     return [{"project": r["project"], "run_count": int(r["run_count"]),
              "last_activity_unix_ms": _ms(r["last_ms"]),
@@ -2351,13 +2364,19 @@ def get_stats(*, window: str = "24h") -> dict:
             """SELECT count(*) AS n FROM (
                    SELECT batch_id FROM ingest_batches GROUP BY batch_id HAVING count(*) > 1) t"""
         ).fetchone()
+        # 内部哨兵 project（节点级硬件采集宿主 run）不计入 run 统计 —— 它不是训练（见 list_runs）
+        hidden = settings.hidden_projects()
         runs = cur.execute(
-            "SELECT count(*) AS n FROM runs WHERE started_at_ms >= %s", (since,)
+            """SELECT count(*) AS n FROM runs
+               WHERE started_at_ms >= %s AND project <> ALL(%(hidden_projects)s::text[])""",
+            {"since": since, "hidden_projects": hidden},
         ).fetchone()
         running = cur.execute(
             """SELECT count(*) AS n FROM runs WHERE status = 'running'
-               AND COALESCE(last_heartbeat_ms, started_at_ms) >= %s""",
-            (R.now_ms() - settings.stale_after_ms(),),
+               AND COALESCE(last_heartbeat_ms, started_at_ms) >= %(fresh_since)s
+               AND project <> ALL(%(hidden_projects)s::text[])""",
+            {"fresh_since": R.now_ms() - settings.stale_after_ms(),
+             "hidden_projects": hidden},
         ).fetchone()
         dropped = cur.execute(
             """SELECT COALESCE(sum(COALESCE((payload ->> 'count')::bigint, 1)),0) AS n
@@ -2716,6 +2735,142 @@ def _sync_asset_archive(cur, asset_id: str, archive: dict) -> None:
                               srv_seq = nextval('record_seq')
            WHERE asset_id = %s""",
         (Jsonb(archive), R.now_ms(), asset_id))
+
+
+# ===========================================================================
+# 服务端收尾巡检（reaper）：把「永远等不到终态」的幽灵记录收敛掉
+#
+# 实测 bug（2026-10-20）：生产库里 17 条 run 永远停在 running（最长 9.4 天）、
+# 5 条归档作业永远停在 queued（最长 9.4 天）——主页「正在运行」区块与
+# /fragments/run-cards?status=running 因此永久显示「疑似失联」的幽灵任务。
+#
+# 根因不是采集挂了：run 的终态**只有**客户端 run.finish 能推进
+# （sidecar 的 atexit / SIGTERM，2 s 预算，docs/02 §4.5-3），kill -9、
+# 训练机长期断电、或验收脚本用裸 HTTP 造 run 时都不会到达；而读取层的
+# stale（docs/02 §7.5）只改显示、不落库 ⇒ run 永远是 running。
+# 归档作业同理：状态机（docs/02 §7.3）只有「租约过期重新可领」，
+# 没有「队列存活期」，目标节点永不来领取时作业永远 queued。
+#
+# 保守性：阈值给得很宽（默认 6 h 远大于断网 1 h 的恢复窗口），
+# 且迟到的 run.finish 仍会覆盖状态（finish_run 无条件写 status）⇒ 误判可自愈。
+# ===========================================================================
+def reap_abandoned_runs(*, abandon_ms: int | None = None, now_ms: int | None = None,
+                        dry_run: bool = False) -> dict:
+    """把断心跳超过阈值的 running run 收尾为 aborted，时长**冻结在最后一次心跳**。
+
+    终态选 aborted 而不是 failed：无法区分「挂了」和「网断了」（docs/02 §7.5），
+    「已中止」是最诚实的说法。同时写一条 note 事件说明是服务端收尾（不新增 kind 枚举）。
+    """
+    abandon = int(abandon_ms if abandon_ms is not None else settings.run_abandon_ms())
+    now = int(now_ms if now_ms is not None else R.now_ms())
+    cutoff = now - abandon
+    hidden = settings.hidden_projects()
+    out: dict[str, Any] = {"cutoff_ms": cutoff, "abandon_ms": abandon,
+                           "reaped": [], "count": 0, "dry_run": bool(dry_run)}
+    with _use(None) as cur:
+        rows = cur.execute(
+            """SELECT run_id, project, run_name, started_at_ms,
+                      COALESCE(last_heartbeat_ms, started_at_ms) AS hb_ms
+               FROM runs
+               WHERE status = 'running'
+                 AND project <> ALL(%(hidden_projects)s::text[])
+                 AND COALESCE(last_heartbeat_ms, started_at_ms) < %(cutoff)s
+               ORDER BY hb_ms""",
+            {"hidden_projects": hidden, "cutoff": cutoff},
+        ).fetchall()
+        if not rows:
+            return out
+        out["reaped"] = [{"run_id": r["run_id"], "project": r["project"],
+                          "run_name": r["run_name"],
+                          "last_heartbeat_ms": int(r["hb_ms"])} for r in rows]
+        out["count"] = len(rows)
+        if dry_run:
+            return out
+        ids = [r["run_id"] for r in rows]
+        cur.execute(
+            """UPDATE runs r SET
+                   status = 'aborted',
+                   finished_at_ms = t.hb_ms,
+                   duration_s = COALESCE(r.duration_s,
+                                         GREATEST(0, (t.hb_ms - t.started_at_ms)/1000.0)),
+                   last_heartbeat_ms = t.hb_ms,
+                   summary = COALESCE(r.summary, '{}'::jsonb) || %(reap)s::jsonb,
+                   finish_count = r.finish_count + 1
+               FROM (SELECT run_id, started_at_ms,
+                            COALESCE(last_heartbeat_ms, started_at_ms) AS hb_ms
+                       FROM runs WHERE run_id = ANY(%(ids)s::text[])) t
+               WHERE r.run_id = t.run_id""",
+            {"ids": ids,
+             "reap": Jsonb({"reason": "server_reaped", "abandon_ms": abandon,
+                            "reaped_at_unix_ms": now})},
+        )
+        for r in rows:
+            apply_event(cur, run_id=r["run_id"], ts_ms=int(r["hb_ms"]), rec={
+                "event_id": "srv-" + R.new_id(),
+                "kind": "note",
+                "severity": "warn",
+                "ts_unix_ms": int(r["hb_ms"]),
+                "seq": 0,
+                "message": ("服务端收尾：断心跳 %d s 超过阈值 %d s，已置为「已中止」"
+                            "（迟到的 run.finish 仍会覆盖此状态）"
+                            % (max(0, (now - int(r["hb_ms"])) // 1000), abandon // 1000)),
+                "payload": {"reason": "server_reaped", "abandon_ms": abandon,
+                            "last_heartbeat_ms": int(r["hb_ms"])},
+            })
+    return out
+
+
+def expire_abandoned_jobs(*, abandon_ms: int | None = None, now_ms: int | None = None,
+                          dry_run: bool = False) -> dict:
+    """把「排队 / 租约过期」超过阈值的归档作业置为 failed（不会有人再来领取）。
+
+    只动 queued 与「租约早过期」的 leased/running：真正在传的作业不碰。
+    """
+    abandon = int(abandon_ms if abandon_ms is not None else settings.job_abandon_ms())
+    now = int(now_ms if now_ms is not None else R.now_ms())
+    cutoff = now - abandon
+    out: dict[str, Any] = {"cutoff_ms": cutoff, "abandon_ms": abandon,
+                           "expired": [], "count": 0, "dry_run": bool(dry_run)}
+    with _use(None) as cur:
+        rows = cur.execute(
+            """SELECT job_id, asset_id, state, node_id, created_at_ms,
+                      COALESCE(started_at_ms, created_at_ms) AS since_ms
+               FROM archive_jobs
+               WHERE (state = 'queued' AND created_at_ms < %(cutoff)s)
+                  OR (state IN ('leased','running')
+                      AND COALESCE(lease_expires_ms, 0) < %(cutoff)s)
+               ORDER BY created_at_ms""",
+            {"cutoff": cutoff},
+        ).fetchall()
+        if not rows:
+            return out
+        out["expired"] = [{"job_id": r["job_id"], "asset_id": r["asset_id"],
+                           "state": r["state"], "node_id": r["node_id"],
+                           "created_at_ms": int(r["created_at_ms"])} for r in rows]
+        out["count"] = len(rows)
+        if dry_run:
+            return out
+        for r in rows:
+            wait_s = max(0, (now - int(r["since_ms"])) // 1000)
+            _set_job_state(
+                cur, r["job_id"], "failed",
+                error=("server_reaped: 作业在 %s 状态等待 %d s 无人执行（阈值 %d s），"
+                       "自动置为失败；可 retry 重新排队"
+                       % (r["state"], wait_s, abandon // 1000)),
+                lease_owner=None, lease_token=None, lease_expires_ms=None,
+                finished_at_ms=now,
+            )
+            _sync_asset_archive(cur, r["asset_id"], {"state": "failed",
+                                                     "job_id": r["job_id"]})
+    return out
+
+
+def reap_abandoned(*, now_ms: int | None = None, dry_run: bool = False) -> dict:
+    """一轮收尾巡检：run 与归档作业各扫一遍。返回两份结果（供日志/接口复用）。"""
+    now = int(now_ms if now_ms is not None else R.now_ms())
+    runs = reap_abandoned_runs(now_ms=now, dry_run=dry_run)
+    jobs = expire_abandoned_jobs(now_ms=now, dry_run=dry_run)
+    return {"now_ms": now, "runs": runs, "jobs": jobs}
 
 
 def job_target_dir(job: dict) -> str:

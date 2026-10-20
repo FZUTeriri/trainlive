@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from . import __version__
+from . import maintenance
 from .api import archive, datasets, ingest, ops, query
 from .api.errors import install_error_handlers
 from .api.middleware import GzipRequestMiddleware, SlowRequestLogMiddleware
@@ -40,7 +41,10 @@ async def lifespan(app: FastAPI):
             log.info("migrations applied: %s", applied or "(up to date)")
         except Exception:
             log.exception("migration failed; /healthz will report db status")
+    # 收尾巡检（reaper）：把永远等不到终态的幽灵 run/归档作业收敛掉（见 maintenance.py）
+    maintenance.start()
     yield
+    await maintenance.stop()
     pool.close_pool()
 
 

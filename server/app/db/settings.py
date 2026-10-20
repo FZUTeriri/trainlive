@@ -104,6 +104,45 @@ def stale_after_ms() -> int:
     return _int("TRAINLIVE_STALE_AFTER_MS", 180000)
 
 
+def hidden_projects() -> list[str]:
+    """内部哨兵 project：不作为"训练 run"展示（见 collector_pull.NODE_LEVEL_PROJECT）。
+
+    这类伪 run 是"节点级硬件采集"的宿主（`hw_samples.run_id` 有 FK → runs），
+    既不是训练、也没有训练语义，混进 run 列表/统计会让页面出现"不存在的任务"。
+    显式按 project 过滤请求时仍可查到它们（排查用）。
+    """
+    return _csv("TRAINLIVE_HIDDEN_PROJECTS", ["__node_monitor__"])
+
+
+def run_abandon_ms() -> int:
+    """running 但断心跳超过该时长 ⇒ 服务端收尾为 aborted（默认 6 h）。
+
+    为什么需要：docs/02 §7.5 规定 3×heartbeat（90 s）只在**读取时**标 stale，不置终态，
+    恢复后自动回到 running —— 这依赖客户端还能回来。但客户端被 `kill -9`、机器长期断电，
+    或验收脚本用裸 HTTP 造了 run 却没发 `run.finish` 时，既没有心跳也没有终态，
+    run 会**永远**停在 running（实测最长 9.4 天）→ 主页永久显示"正在运行/疑似失联"的幽灵任务。
+
+    阈值给得足够宽（6 h ≫ 断网 1 h 的恢复窗口，docs/02 §7.5），且迟到的 `run.finish`
+    仍会覆盖状态（finish_run 无条件写 status），所以正常训练不受影响。
+    """
+    return _int("TRAINLIVE_RUN_ABANDON_MS", 6 * 3600_000)
+
+
+def job_abandon_ms() -> int:
+    """归档作业排队/租约过期超过该时长 ⇒ 服务端置 failed（默认 6 h）。
+
+    作业状态机（docs/02 §7.3）只有"租约过期重新可领"，**没有**队列存活期：
+    目标节点永远不来领取（节点已下线/是测试节点）时，作业会永远停在 queued
+    → 页面显示"正在排队"的幽灵任务。
+    """
+    return _int("TRAINLIVE_JOB_ABANDON_MS", 6 * 3600_000)
+
+
+def sweep_interval_s() -> int:
+    """服务端收尾巡检（reaper）间隔秒；0 = 关闭（默认 60 s）。"""
+    return _int("TRAINLIVE_SWEEP_INTERVAL_S", 60)
+
+
 def pool_min() -> int:
     return _int("TRAINLIVE_POOL_MIN", 1)
 
