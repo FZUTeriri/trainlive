@@ -69,8 +69,8 @@ rsync -az --exclude certs/ --exclude 'secrets/*' deploy/ cpu75:/home/liangzhu/tr
 # 1) 初始化（幂等：已存在的一律保留）
 ssh cpu75 'cd /home/liangzhu/trainlive-prod && ./scripts/initialize-deployment.sh'
 
-# 2) 构建 + 启动
-ssh cpu75 'cd /home/liangzhu/trainlive-prod && docker compose build api && docker compose up -d'
+# 2) 构建 + 启动（更新 api 后必须 reload nginx，原因见下方警告框）
+ssh cpu75 'cd /home/liangzhu/trainlive-prod && docker compose build api && docker compose up -d && docker exec trainlive-nginx nginx -s reload'
 ssh cpu75 'cd /home/liangzhu/trainlive-prod && docker compose ps'
 
 # 3) 验收
@@ -82,7 +82,7 @@ curl -sk -o /dev/null -w '%{http_code}\n' https://10.26.15.53:15001/   # 401（�
 
 | 改了什么 | 命令 |
 |---|---|
-| `server/ web/ archiver/` 代码 | `docker compose build api && docker compose up -d api` |
+| `server/ web/ archiver/` 代码 | `docker compose build api && docker compose up -d api && docker exec trainlive-nginx nginx -s reload` |
 | `config/nginx.conf` | `docker exec trainlive-nginx nginx -t && docker exec trainlive-nginx nginx -s reload` |
 | `compose.yaml` | `docker compose up -d`（会按需重建） |
 | `cron/run-scheduler.sh` | `docker compose up -d --force-recreate cron` |
@@ -99,6 +99,23 @@ zcat /share/users/liangzhu/trainlive-archive/backup/trainlive_<UTC>.sql.gz | \
   docker exec -i -e PGPASSWORD="$(ssh cpu75 cat /home/liangzhu/trainlive-prod/secrets/pg_password)" \
     trainlive-postgres psql -U trainlive -d trainlive
 ```
+
+### ⚠️ 更新 api 后为什么必须 reload nginx
+
+`config/nginx.conf` 用的是静态 `upstream trainlive_api { server api:8000; }`：域名在 **nginx 启动时解析一次**并缓存，
+api 容器重建（`docker compose up -d api`）会换新 IP，nginx 却仍打旧 IP，于是：
+容器内 `/healthz` 探针 200、`docker compose ps` 也显示 api healthy，但**经 nginx 的所有页面/片段请求 502**，
+nginx 自身变 `unhealthy`。**2026-10-20 实测踩中过。**
+
+立即恢复（一条命令，不用重启容器）：
+
+```bash
+ssh cpu75 'cd /home/liangzhu/trainlive-prod && docker exec trainlive-nginx nginx -s reload'
+```
+
+彻底修复（可选，本次未实施）：给 nginx 加 `resolver 127.0.0.11 valid=10s ipv6=off;`，
+并把 `proxy_pass http://trainlive_api;` 换成变量形式（`set $up http://api:8000;` + `proxy_pass $up;`），
+让 nginx 按 TTL 重新解析，从此不必手工 reload。
 
 ## 4. UI 访问控制（F12：**哪些路径豁免 basic auth**）
 

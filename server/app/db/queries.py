@@ -2368,7 +2368,7 @@ def get_stats(*, window: str = "24h") -> dict:
         hidden = settings.hidden_projects()
         runs = cur.execute(
             """SELECT count(*) AS n FROM runs
-               WHERE started_at_ms >= %s AND project <> ALL(%(hidden_projects)s::text[])""",
+               WHERE started_at_ms >= %(since)s AND project <> ALL(%(hidden_projects)s::text[])""",
             {"since": since, "hidden_projects": hidden},
         ).fetchone()
         running = cur.execute(

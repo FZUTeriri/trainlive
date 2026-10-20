@@ -84,3 +84,32 @@ cpu75 trainlive-prod：rsync -> docker compose build api -> up -d api pull（旧
 - nginx 日志 30 分钟采样：用户浏览器只有每 60 s 一次 GET /fragments/run-cards，没有任何页面请求（无 GET /、无 GET /runs、无 GET /static/**、无 4xx/5xx/499）=> 点击根本没有离开浏览器。
 
 仓库代码里唯一能造成「整页点不动」的机制是 app.js 的 .modal-overlay（position: fixed; inset: 0; z-index: 100，仅由归档弹窗创建，且只在 /models 与资产表上触发）：弹窗若被留在打开状态，页面其余部分都会点不动，与「轮询还在跑、点击没反应」现象一致。建议处理顺序：强刷（Cmd+Shift+R）；若仍不行，按 F12 打开 Console 把报错或截图给我，或直接访问 https://10.26.15.53:15001/runs，我按现场证据继续定位。本轮没有回滚 HEAD：证据不支持回滚能修好菜单，回滚反而会丢掉刚验证过的收尾逻辑。
+
+## 6. 上线过程中发现并修掉的两个问题（都不是"幽灵任务"本身，但都是本次改动引入/暴露的）
+
+### 6.1 get_stats 占位符混用：统计口径被静默降级为「—」
+
+- 现象：加完"隐藏哨兵 project"过滤后，主页 KPI「今日新增 run」「上报吞吐」变成 ${B}—${B}（页面仍 200）。
+- 根因：${B}queries.py${B} 里新的 runs 统计 SQL 把**位置占位符 ${B}%s${B}** 和**命名占位符 ${B}%(hidden_projects)s${B}** 写在一条语句里，
+  psycopg 直接抛 ${B}ProgrammingError: positional and named placeholders cannot be mixed${B}；
+  而 ${B}pages.py${B} 的 ${B}call("get_stats", ..., default=None)${B} 会吞掉异常 → 页面照常渲染，只是没有统计数字。
+  **这正是"页面看起来正常、数据悄悄变错"的典型姿势，靠肉眼看页面发现不了。**
+- 定位方式：在生产容器里对真实库直接调 ${B}Q.get_stats(window="24h")${B}（不经页面）→ 立刻暴露 traceback。
+- 修复：改用命名占位符 ${B}%(since)s${B}；重新构建部署后 ${B}get_stats${B} 返回正常（runs_started / runs_running / db_size_bytes 均有值），
+  主页 KPI 恢复为数字（今日新增 run = 0、上报吞吐 = 0 批/分钟）。
+
+### 6.2 nginx 静态 upstream：api 容器重建后全站 502
+
+- 现象：${B}docker compose up -d api${B} 之后，${B}/healthz${B} 直连容器 200、api 容器 healthy，
+  但经 nginx 的 ${B}/ /runs /models /datasets${B} 全部 **502**，只有 ${B}/hardware/${B}（另一个 upstream）正常；nginx 变成 ${B}unhealthy${B}。
+  用户浏览器当时正在轮询的 ${B}/fragments/run-cards${B} 也拿到 502（nginx 错误日志：
+  ${B}connect() failed (111: Connection refused) ... upstream: "http://192.168.0.2:8000/..."${B}，客户端 ${B}10.26.48.168${B} = 用户 Chrome）。
+- 根因：${B}nginx.conf${B} 用静态 ${B}upstream trainlive_api { server api:8000; }${B}，域名只在 **nginx 启动时解析一次**，
+  api 容器重建换 IP 后 nginx 仍打旧 IP。
+- 立即修复：${B}docker exec trainlive-nginx nginx -s reload${B}（reload 会重新解析 upstream）→ 五页全部 200。
+- 流程修复：已在 ${B}deploy/README.md${B} 的部署命令与「日常更新」表中加入 reload，并写了原因与彻底修复方案（${B}resolver 127.0.0.11${B} + 变量 proxy_pass，本次未实施）。
+
+### 6.3 教训（已写进流程）
+
+1. **改完必须验证到"数据层"**，不能只看 HTTP 200：定位 6.1 靠的是在生产容器里直调函数，而不是刷页面。
+2. **每次重建 api 都要 reload nginx**，否则用户看到的是 502，而服务端所有探针都是绿的。
