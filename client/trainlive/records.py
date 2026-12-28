@@ -34,7 +34,7 @@ def envelope(
     is_replay: bool = False,
     batch_id: Optional[str] = None,
     sent_at_ms: Optional[int] = None,
-    client_version: str = "0.1.0",
+    client_version: str = "0.1.1",
 ) -> dict:
     ts, ms, mono = ts_triplet(sent_at_ms)
     ck = dict(clock or {})

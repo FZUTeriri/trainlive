@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trainlive"
-version = "0.1.0"
+version = "0.1.1"
 description = "trainlive 训练侧采集客户端（纯 Python 标准库，零第三方依赖）"
 readme = "README.md"
 requires-python = ">=3.9"

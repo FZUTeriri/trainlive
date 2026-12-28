@@ -116,7 +116,7 @@ class Pipeline:
         role: str = "sidecar",
         local_rank: Optional[int] = None,
         hostname: Optional[str] = None,
-        client_version: str = "0.1.0",
+        client_version: str = "0.1.1",
         on_batch: Optional[Callable[[str, dict], None]] = None,
     ):
         self.wal = wal

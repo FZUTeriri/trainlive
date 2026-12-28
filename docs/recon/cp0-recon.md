@@ -948,3 +948,14 @@ NPU7    HCCS   HCCS   HCCS   HCCS   HCCS   HCCS   HCCS      X     48-71
 | npu6（:60922）卡数/序列号 | 🟡 仍未补（该端口本次未复核是否可连；非关键路径） |
 | QWEN6 卡身份 | ✅ 已核实（4 卡序列号互异于 CP0，见 §7.10） |
 | `-t topo` / `-t hccs` | ✅ `topo` 已采（§7.11a）；`hccs` 需 `-c`，未展开 |
+
+---
+
+## 八、2026-10-22 补记：trainlive 节点清单定案（Lead）
+
+> 本节是 2026-10-22 的部署事实，与上文（2026-10-08 只读核实）时间线不同；上文一律不改动。
+
+- **trainlive 平台接入的训练节点定为 4 台**：`cp0`(:60722)、`npu1`(:60622)、`npu5`(:60822)、`npu6`(:60922)，均经 `10.26.15.52` 映射、root 登录、**每台 8 卡**（doctor `npu_info` 实测 卡数=8，补上了 §7 表中 npu6「卡数未核实」的空）。
+- **QWEN6（:60122）不在 trainlive 节点清单内**（用途不同，未接入本平台）。
+- 四台已完成 client 0.1.1 部署（`/opt/trainlive/client`）、doctor 全过（失败 0 项）与真实上报冒烟（`sidecar-smoke-*`，run 状态 finished）。
+- **npu6 无 scp/sftp**，文件分发用 ssh 管道：`cat 文件 | ssh -p 60922 -i ~/.ssh/id_qwen_transfer06 root@10.26.15.52 'cat > 目标'`；它也没有 ssh 别名。

@@ -24,7 +24,7 @@ from .runtime import (NullRuntime, RunHandle, Runtime, current_run, current_runt
                       register_dataset, set_current)
 from .util import Logger, set_default_logger
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = [
     "init", "current_run", "log_metrics", "log_loss", "log_grad_norm", "log_event",
     "note", "heartbeat", "flush", "finish", "register_asset", "register_dataset",

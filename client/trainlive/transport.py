@@ -13,15 +13,17 @@ from __future__ import annotations
 import gzip
 import http.client
 import json
+import os
 import socket
 import ssl
 import threading
 import time
 import urllib.parse
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-USER_AGENT = "trainlive/0.1.0 (python-stdlib)"
+USER_AGENT = "trainlive/0.1.1 (python-stdlib)"
 
 # 网络类失败（走退避重试）
 NETWORK_EXC = (socket.timeout, socket.error, ssl.SSLError, http.client.HTTPException,
@@ -344,3 +346,108 @@ def _parse_retry_after(value: Optional[str]) -> Optional[float]:
         return max(0.0, float(value))
     except (TypeError, ValueError):
         return None
+
+
+class DryRunTransport:
+    """`--dry-run` 模式：不联网，把每个「本应发出的请求」原样落盘（docs/02 §7.4）。
+
+    包装真实 Transport，覆盖 runtime 用到的全部接口（clock / sync_clock /
+    post_register / post_finish / post_heartbeat / post_batch / close），
+    返回合成 Response(status=200/201)：sender 循环照常 ack、WAL 照常排空、
+    收尾照常完成 —— 唯一的区别是**一个字节都不上网**，适合：
+    - 新节点装好后离线核对解析/采集链路（不往服务端灌脏数据）；
+    - 复现「这条日志为什么没出曲线」类问题。
+
+    落盘布局（`<dry_run_dir>/`，按发送顺序编号）：
+    - `NNNNNN-run-register.json`   run.register 请求（含合成 run_id）
+    - `NNNNNN-batch.json`          批次元信息 + 解压后的信封（人可读）
+    - `NNNNNN-batch.json.gz`       批次原始 gzip 字节（可离线重放）
+    - `NNNNNN-heartbeat.json` / `NNNNNN-run-finish.json`
+    """
+
+    def __init__(self, inner: Transport, dry_run_dir: str, logger: Any = None):
+        self._inner = inner
+        self._dir = dry_run_dir or "/tmp/trainlive-dry-run"
+        self._logger = logger
+        self._seq = 0
+        self._lock = threading.Lock()
+        os.makedirs(self._dir, exist_ok=True)
+        # 离线模式：时钟以本地为准（offset=0），不产生 client.clock_skew 事件
+        self.clock = {"offset_ms": 0.0, "rtt_ms": 0.0,
+                      "synced_at_unix_ms": int(time.time() * 1000),
+                      "skew_warn": False}
+
+    # ------------------------------------------------------------------
+    def _reserve(self, name: str) -> str:
+        """分配下一个序号，返回不带扩展名的基础路径（线程安全）。"""
+        with self._lock:
+            self._seq += 1
+            return os.path.join(self._dir, "%06d-%s" % (self._seq, name))
+
+    def _dump_json(self, path: str, payload: dict) -> None:
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2, default=str)
+        except Exception as exc:                              # noqa: BLE001
+            if self._logger:
+                self._logger.warn("dry-run 落盘失败（%s）: %s" % (path, exc))
+
+    # ------------------------------------------------------------------
+    def sync_clock(self) -> dict:
+        self.clock = {"offset_ms": 0.0, "rtt_ms": 0.0,
+                      "synced_at_unix_ms": int(time.time() * 1000),
+                      "skew_warn": False}
+        if self._logger:
+            self._logger.info("dry-run：跳过时钟同步（离线，offset 按 0 处理）")
+        return dict(self.clock)
+
+    def post_register(self, record: dict) -> Response:
+        run_id = "dryrun-%s" % uuid.uuid4().hex[:12]
+        self._dump_json(self._reserve("run-register") + ".json",
+                        {"synthetic_run_id": run_id, "request": record})
+        return Response(status=201, body={"run_id": run_id, "created": True})
+
+    def post_finish(self, run_id: str, record: dict) -> Response:
+        self._dump_json(self._reserve("run-finish") + ".json",
+                        {"run_id": run_id, "request": record})
+        return Response(status=200, body={"ok": True})
+
+    def post_heartbeat(self, run_id: str, record: dict) -> Response:
+        self._dump_json(self._reserve("heartbeat") + ".json",
+                        {"run_id": run_id, "request": record})
+        return Response(status=200, body={"ok": True})
+
+    def post_batch(self, blob: bytes, *, run_id: Optional[str] = None,
+                   client_run_id: Optional[str] = None, is_replay: bool = False,
+                   session_id: Optional[str] = None,
+                   precompressed: bool = True) -> Response:
+        try:
+            env = json.loads(gzip.decompress(blob).decode("utf-8"))
+        except Exception:                                     # noqa: BLE001
+            env = None
+        meta = {"run_id": run_id, "client_run_id": client_run_id,
+                "is_replay": is_replay, "session_id": session_id}
+        if env is not None:
+            meta["batch_id"] = env.get("batch_id")
+            meta["stream"] = env.get("stream")
+            meta["records"] = len(env.get("records") or [])
+            meta["envelope"] = env
+        base = self._reserve("batch")
+        try:
+            with open(base + ".json.gz", "wb") as f:
+                f.write(blob)
+            if env is not None:
+                self._dump_json(base + ".json", meta)
+        except Exception as exc:                              # noqa: BLE001
+            if self._logger:
+                self._logger.warn("dry-run 落盘失败（%s）: %s" % (base, exc))
+        n = len((env or {}).get("records") or []) if env is not None else 1
+        return Response(status=200,
+                        body={"applied": {"records": n}, "hints": None,
+                              "rejected": []})
+
+    def close(self) -> None:
+        try:
+            self._inner.close()
+        except Exception:                                     # noqa: BLE001
+            pass

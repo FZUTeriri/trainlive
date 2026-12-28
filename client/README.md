@@ -28,7 +28,7 @@ ssh CP0 'mkdir -p /opt/trainlive/client && tar xzf /tmp/trainlive-client.tgz -C 
 
 ```bash
 python3 -m pip wheel --no-deps --no-build-isolation -w dist client/
-python3 -m pip install --no-index --no-deps dist/trainlive-0.1.0-py3-none-any.whl
+python3 -m pip install --no-index --no-deps dist/trainlive-0.1.1-py3-none-any.whl
 # 装完自检：pip list 里除了 trainlive 不应出现任何新依赖
 ```
 

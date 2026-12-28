@@ -30,10 +30,10 @@ from .parser import (LogParser, LogTailer, extract_config_summary, json_dumps_st
                      sha256_file, wait_for_file)
 from .pipeline import P0, P1, P2, P3, Counters, Pipeline, priority_for
 from .snapshot import collect_snapshot
-from .transport import Transport
+from .transport import DryRunTransport, Transport
 from .util import Logger, new_id, new_session_id, read_text, safe_float, ts_triplet
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 
 class HwLeaderLock:
@@ -127,6 +127,12 @@ class Runtime:
                              logger=self.logger, counters=self.counters)
         self.wal.init_dirs()
         self.transport = Transport(cfg, self.logger, self.counters)
+        if cfg.dry_run:
+            # F17 dry-run：不联网，请求落盘（docs/02 §7.4）——真实 Transport 被
+            # 包在里层但永远不会发起连接；目录默认放在 buffer_dir/dry-run
+            dry_dir = cfg.dry_run_dir or os.path.join(cfg.buffer_dir, "dry-run")
+            self.logger.info("dry-run 模式：不联网，所有请求落盘到 %s" % dry_dir)
+            self.transport = DryRunTransport(self.transport, dry_dir, self.logger)
         self.pipeline = Pipeline(
             wal=self.wal, counters=self.counters, logger=self.logger,
             session_id=self.session_id, node_id=self.node_id,

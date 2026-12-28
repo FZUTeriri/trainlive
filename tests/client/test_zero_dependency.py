@@ -53,7 +53,7 @@ def test_import_without_site_packages():
                                              "HOME": os.environ.get("HOME", "")},
         timeout=60)
     assert p.returncode == 0, p.stderr
-    assert p.stdout.strip() == "0.1.0"
+    assert p.stdout.strip() == "0.1.1"
 
 
 def test_import_is_cheap_and_io_free():
