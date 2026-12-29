@@ -284,3 +284,25 @@ curl -sk -u trainlive:<口令> https://172.16.12.75:15001/api/v1/capabilities | 
 3. `secrets/` 与私钥内容不得出现在输出、文档、日志或汇报里（只引用路径）；目录已 gitignore。
 4. 归档源目录**默认不删**；`delete_source=true` 需 M1 传 `confirm_run_name` == run 名，且节点 agent 显式开 `--allow-delete-source`，删除方式只做 `rename` 为 `*.deleted.<ts>` 保留 24h。
 5. 根盘余量有限（106 GB）：不要把 NFS 内容拷到根盘再传，不要给 api 挂大缓存目录。
+
+
+## 发布 TensorBoard 训练机安装包
+
+在仓库根目录用 Python 3.12 构建安装包。下面为 ARM64 和 x86_64 分别下载可用于 Linux 的依赖 wheel。如已有离线 wheelhouse，将对应 wheel 放到同名目录即可。
+
+```bash
+python3.12 -m pip wheel --no-deps --wheel-dir client/tensorboard/dist client/tensorboard
+for arch in aarch64 x86_64; do
+  python3.12 -m pip download --only-binary=:all: --python-version 3.12 \
+    --platform "manylinux2014_$arch" --platform "manylinux_2_28_$arch" \
+    --dest "client/tensorboard/dist/wheelhouse-linux-$arch-cp312" 'tensorboard>=2.18,<3'
+done
+python3.12 client/tensorboard/install/build_bundle.py --ca-file /path/to/public/ca.crt
+(cd web/static/agent-install && sha256sum -c SHA256SUMS)
+```
+
+使用公开受信任证书的部署可以省略 `--ca-file`。输出放在 `web/static/agent-install/`，随 `COPY web/` 进入 API 镜像。生成的归档和校验文件由发布构建提供，源码仓库仅跟踪安装页面和脚本。构建服务器从 Git 拉取代码时，应在构建镜像前生成包，或将已校验的发布包同步到同一目录。
+
+升级已有部署时，用 `server/migrations` 自动应用 `007` 至 `009`。这些迁移复用早期生产扩展的表及字段。保持现有数据库卷、归档路径及网页账号文件，检查现有 Compose override 指向的新 API 镜像。需要全局实例管理权限时，通过 Compose 的 `TRAINLIVE_INSTANCE_ADMINS` 配置逗号分隔的网页用户名。Nginx 使用本仓库对应的代理规则，为训练机注册、心跳和下载放行，同时由 API 校验上传凭据。既有固定节点的用户继续使用原配置；旧机器身份服务的运维脚本位于 `deploy/tensorboard-machine/`。
+
+在切换后的服务上检查 `/healthz`、账户页、安装页、ARM64/x86_64 下载与校验。用一个测试 API Key 完成注册、写入 TensorBoard 标量、核对曲线与终态，再验证固定节点的主令牌及已经登记的备用令牌。用户操作见 [TrainLive 用户手册](../docs/tensorboard-user-guide.md)。

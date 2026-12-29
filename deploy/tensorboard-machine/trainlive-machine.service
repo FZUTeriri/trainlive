@@ -1,0 +1,19 @@
+[Unit]
+Description=TrainLive machine identity and user enrollment
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/trainlive/machine_broker.py
+RuntimeDirectory=trainlive-machine
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

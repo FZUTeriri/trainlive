@@ -19,6 +19,10 @@
 
 ---
 
+## TensorBoard 训练接入
+
+在网页登录后创建个人 API Key，即可在可访问 TrainLive 的 Linux 训练机或容器自助安装采集器。支持实时标量、指标分组与分页、实例管理和训练状态上报。见 [用户安装与训练上报手册](docs/tensorboard-user-guide.md)。
+
 ## 五分钟上手
 
 ### 1) 训练侧（NPU 节点，零侵入）

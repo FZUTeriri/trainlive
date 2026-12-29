@@ -69,6 +69,8 @@ def reset_schema(dsn: str | None = None, migrations_dir: Path | None = None) -> 
     显式列出表名（不用 DROP SCHEMA public），避免误伤同库里别人的对象。
     """
     tables = [
+        "user_run_owners", "training_instances", "user_api_keys",
+        "agent_run_owners", "agent_users", "agent_nonces", "agent_machines",
         "archive_jobs", "assets", "datasets", "hw_rollup_1m", "hw_samples",
         "metric_points", "events", "sys_snapshots", "ingest_batches",
         "client_sessions", "blobs", "runs", "nodes", "schema_migrations",

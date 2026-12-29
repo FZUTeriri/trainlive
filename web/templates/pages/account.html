@@ -1,0 +1,51 @@
+{% extends "layout/base.html" %}
+{% block content %}
+<section class="sec account-page" data-tl-account>
+  <div class="sec-head">
+    <div>
+      <h1>账户与 API Key</h1>
+      <p>当前用户 <strong>{{ account_username }}</strong></p>
+      <p class="muted">API key 绑定当前用户，可注入到临时训练容器中上传指标。</p>
+    </div>
+  </div>
+  <div class="card account-card">
+    <div class="account-create">
+      <label class="field">
+        <span>名称</span>
+        <input data-tl-key-label type="text" maxlength="120" placeholder="例如 npu1-grpo 或 docker-job">
+      </label>
+      <button class="btn" type="button" data-tl-key-create>创建 API key</button>
+    </div>
+    <p class="muted small">密钥明文只会显示一次。训练容器重建后，把同一个 key 重新注入即可。</p>
+    <p data-tl-key-status role="status"></p>
+    <div class="banner banner-warn" data-tl-key-once hidden>
+      <p>请保存这次生成的 API Key。</p>
+      <input data-tl-key-value readonly aria-label="新 API Key">
+      <button class="btn" type="button" data-tl-key-copy>复制 API Key</button>
+    </div>
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>名称</th><th>创建时间</th><th>最后使用</th><th>状态</th><th></th></tr></thead>
+        <tbody data-tl-key-list><tr><td colspan="5" class="muted">正在加载…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="account-help">
+      <h3>训练机接入</h3>
+      <p>创建 API key 后，在训练容器打开终端，按照<a href="/static/agent-install/index.html">采集器安装指南</a>执行一键安装。每个实例单独显示，注销某个实例不会影响其他实例。</p>
+    </div>
+  </div>
+</section>
+<section class="sec" data-tl-instances>
+  <div class="sec-head"><div><h2>训练实例</h2><p class="muted">最近心跳超过 3 分钟时显示离线。训练任务状态由训练自己的上报决定。</p></div></div>
+  <div class="card">
+    <label><input type="checkbox" id="tl-instances-archived"> 显示已归档实例</label>
+    <button class="btn" type="button" id="tl-instances-refresh">刷新</button>
+    <p id="tl-instances-message" role="status"></p>
+    <div class="table-wrap"><table class="table">
+      <thead><tr><th>实例 / 所属用户</th><th>主机 / 系统用户</th><th>状态</th><th>最后活动</th><th>训练任务</th><th>操作</th></tr></thead>
+      <tbody id="tl-instances-list"></tbody>
+    </table></div>
+  </div>
+</section>
+<script src="/static/js/trainlive-instances.js" defer></script>
+{% endblock %}

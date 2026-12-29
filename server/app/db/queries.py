@@ -311,7 +311,9 @@ def find_node_by_token(token: str) -> dict | None:
     digest = hashlib.sha256(token.encode()).hexdigest()
     with pool.connect() as conn, conn.cursor() as cur:
         row = cur.execute(
-            "SELECT * FROM nodes WHERE token_sha256 = %s AND enabled", (digest,)
+            """SELECT * FROM nodes WHERE enabled
+               AND (token_sha256 = %s OR secondary_token_sha256 = %s)
+               ORDER BY (token_sha256 = %s) DESC LIMIT 1""", (digest, digest, digest)
         ).fetchone()
     return row
 

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trainlive-tb-agent"
+version = "0.3.0"
+description = "Publish TensorBoard scalars from multiple local runs to TrainLive"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["tensorboard>=2.18,<3"]
+
+[project.optional-dependencies]
+test = ["fastapi>=0.100,<1", "httpx>=0.24,<1"]
+
+[project.scripts]
+trainlive-tb = "trainlive_tb_agent.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["trainlive_tb_agent*"]

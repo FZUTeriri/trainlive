@@ -6,6 +6,7 @@ tests/
 deploy/certs/
 deploy/secrets/
 *.tar.gz
+!web/static/agent-install/trainlive-tb-install-linux-*-cp312.tar.gz
 **/__pycache__/
 **/*.pyc
 .pytest_cache/

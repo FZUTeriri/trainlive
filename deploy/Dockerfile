@@ -48,7 +48,7 @@ RUN chmod 0755 /usr/local/bin/entrypoint-api.sh /app/tools/tlive-* \
 # 只装客户端（不装 sshd），镜像仍保持无 daemon。
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends openssh-client; \
+    apt-get install -y --no-install-recommends openssh-client openssl; \
     rm -rf /var/lib/apt/lists/*; \
     command -v ssh
 

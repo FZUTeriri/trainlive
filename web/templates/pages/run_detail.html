@@ -120,6 +120,9 @@
 </section>
 
 {# ============ 4. 训练曲线 ============ #}
+{% if tensorboard %}
+  {% include "fragments/tensorboard_metrics.html" %}
+{% else %}
 <section class="sec" id="curves">
   <div class="sec-head">
     <h2>训练曲线</h2>
@@ -199,9 +202,9 @@
     {% endif %}
   {% endif %}
 
-  {# 初始数据：JSON 走 <script type="application/json">，Jinja tojson 会转义 </script>，且前端只 JSON.parse，绝不 innerHTML #}
-  <script type="application/json" id="tl-metrics-init">{{ metrics | tojson }}</script>
 </section>
+{% endif %}
+<script type="application/json" id="tl-metrics-init">{{ metrics | tojson }}</script>
 
 {# ============ 5. 硬件快照 ============ #}
 <section class="sec" id="hardware">

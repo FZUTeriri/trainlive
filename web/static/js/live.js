@@ -109,7 +109,20 @@
   }
 
   function applyRunPayload(host, payload, store) {
+    var metrics = (payload.metrics || []).flatMap(function (item) {
+      if (!item.series) return [item];
+      return item.series.flatMap(function (series) {
+        return series.points.map(function (point) {
+          return {stream: item.stream, metric: series.metric, step: point[0], value: point[1], ts_ms: point[2]};
+        });
+      });
+    });
+    if (metrics.length >= 2000 && payload.metrics_seq_max != null) {
+      payload.next_seq = payload.metrics_seq_max;
+    }
+    payload.metrics = metrics;
     var result = store.ingest(payload);
+    host.dispatchEvent(new CustomEvent('tl:metrics', {detail: {store: store, touched: result.touched}}));
 
     if (result.added || result.replaced) {
       document.querySelectorAll('.chart[data-tl-chart]').forEach(function (el) {
