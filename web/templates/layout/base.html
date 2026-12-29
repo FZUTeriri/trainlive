@@ -15,6 +15,7 @@
   <script src="/static/js/app.js" defer></script>
   <script src="/static/js/live.js" defer></script>
   <script src="/static/js/viewer.js" defer></script>
+  <script src="/static/js/trainlive-account.js" defer></script>
 </head>
 <body data-api-base="{{ api_base }}" data-frag-base="{{ frag_base }}">
 <header class="topbar">
@@ -28,6 +29,9 @@
       <a href="/datasets" class="{% if active_nav == 'datasets' %}on{% endif %}">数据集</a>
     </nav>
     <div class="topbar-right">
+      <a href="/static/agent-install/index.html">训练机安装</a>
+      <a href="/account"{% if active_nav == 'account' %} aria-current="page"{% endif %} data-tl-session-user>账户</a>
+      <a href="/logout" data-tl-session-logout hidden>退出登录</a>
       {% include "partials/usage_bar.html" %}
       {% include "partials/health_badge.html" %}
     </div>
@@ -40,7 +44,7 @@
 </main>
 
 <footer class="foot">
-  <span>trainlive · 只读展示（v1 不含任何写操作：启动/停止/编辑均不在本界面）</span>
+  <span>trainlive · 训练监控与账户管理</span>
   <span class="muted">数据源：PostgreSQL · 实时刷新：2 s 增量轮询</span>
 </footer>
 {% block scripts %}{% endblock %}

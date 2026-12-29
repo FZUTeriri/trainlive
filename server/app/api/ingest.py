@@ -8,11 +8,14 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, Query, Request, Response
 from psycopg.types.json import Jsonb
 
+from .. import agent_enrollment
 from ..db import pool, queries as Q
 from ..db import settings
 from ..models import records as R
-from .deps import request_body, require_node
+from . import instances
+from .deps import request_body, require_machine_node, require_node
 from .errors import ApiError
+from .user_keys import guard_registration, is_user_principal, require_run_owner, save_run_owner
 
 log = logging.getLogger("trainlive.api.ingest")
 router = APIRouter(tags=["ingest"])
@@ -59,9 +62,17 @@ def register_run(response: Response, payload: Any = Body(...),
                  node: dict = Depends(require_node)) -> dict:
     """A2：创建/重注册 run（幂等键 `(project, client_run_id)`）。"""
     record = _extract_single(payload, "run.register")
+    agent_enrollment.scope_registration(node, record)
+    instances.scope_registration(node, record)
+    if node.get("auth_kind") == "user_api_key":
+        record["nodes"] = [{"node_id": node["node_id"], "role": "trainer"}]
     with pool.connect() as conn, conn.cursor() as cur:
+        guard_registration(cur, record, node)
         run_id, created = Q.upsert_run_register(cur, record, node_id=node["node_id"])
-        Q.update_node_snapshot(cur, node_id=node["node_id"])
+        agent_enrollment.save_owner(cur, run_id, node)
+        save_run_owner(cur, run_id=run_id, node=node)
+        if not is_user_principal(node):
+            Q.update_node_snapshot(cur, node_id=node["node_id"])
         # F14：key_params 规范化（客户端已给的键优先；YAML blob 到达后再补齐，见 A7）
         Q.sync_key_params(cur, run_id)
     response.status_code = 201 if created else 200
@@ -87,7 +98,7 @@ def post_batches(run_id: str, response: Response, payload: Any = Body(...),
 # --------------------------------------------------------------------------- A4
 @router.post("/runs/by-client-id/{client_run_id}/batches")
 def post_batches_by_client_id(client_run_id: str, response: Response, payload: Any = Body(...),
-                              node: dict = Depends(require_node),
+                              node: dict = Depends(require_machine_node),
                               project: str | None = Query(default=None)) -> dict:
     """A4：离线冷启动路径 —— run 还不存在时自动建 provisional run。"""
     envelope, accepted, rejected = _validate(payload)
@@ -107,6 +118,9 @@ def post_batches_by_client_id(client_run_id: str, response: Response, payload: A
                 "ts_unix_ms": envelope.get("sent_at_unix_ms"),
                 "nodes": [{"node_id": node["node_id"], "role": "trainer"}],
             }
+            agent_enrollment.scope_registration(node, stub)
+            instances.scope_registration(node, stub)
+            guard_registration(cur, stub, node)
             run_id, _created = Q.upsert_run_register(
                 cur, stub, node_id=node["node_id"], provisional=True,
                 project_override=project or "default",
@@ -150,7 +164,7 @@ def finish_run(run_id: str, payload: Any = Body(...),
 def upload_blob(run_id: str, response: Response,
                 content: bytes = Depends(request_body),
                 name: str | None = Query(default=None), kind: str | None = Query(default=None),
-                node: dict = Depends(require_node)) -> dict:
+                node: dict = Depends(require_machine_node)) -> dict:
     """A7：小文本 blob（配置/脚本/日志/manifest），≤ `max_blob_bytes`。
 
     请求体为**裸字节**（`Content-Type` 任意，建议 `application/gzip` 或 `text/plain`）；
@@ -173,7 +187,7 @@ def upload_blob(run_id: str, response: Response,
 # --------------------------------------------------------------------------- A8
 @router.post("/nodes/{node_id}/progress")
 def node_progress(node_id: str, payload: dict = Body(...),
-                  node: dict = Depends(require_node)) -> dict:
+                  node: dict = Depends(require_machine_node)) -> dict:
     """A8：节点侧归档执行器的进度上报（与 M7 同语义，路径不同）。"""
     from .errors import ApiError
     if node["node_id"] != node_id:
@@ -225,6 +239,10 @@ def _require_run(cur, run_id: str, node: dict) -> dict:
     row = cur.execute("SELECT * FROM runs WHERE run_id = %s", (run_id,)).fetchone()
     if not row:
         raise ApiError("not_found", f"run {run_id} not found", status=404)
+    require_run_owner(cur, run_id=run_id, node=node)
+    agent_enrollment.require_owner(cur, run_id, node)
+    if is_user_principal(node):
+        return row
     nodes = row.get("nodes") or []
     node_ids = {n.get("node_id") for n in nodes if isinstance(n, dict)}
     if node_ids and node["node_id"] not in node_ids:
@@ -241,12 +259,23 @@ def _handle_batch(*, run_id: str, payload: Any, node: dict, response: Response) 
 
 def _apply_and_respond(*, run_id: str, envelope: dict, accepted: list[dict],
                        rejected: list[dict], node: dict, response: Response) -> dict:
+    agent_enrollment.scope_batch(node, run_id, envelope, accepted)
+    instances.scope_batch(node, run_id, envelope, accepted)
+    if node.get("auth_kind") == "user_api_key" and any(
+        record["type"] not in ("metrics", "run.heartbeat", "run.finish") for record in accepted
+    ):
+        raise ApiError("forbidden", "API key can only upload training metrics and status", status=403)
     batch_id = envelope["batch_id"]
     clock = envelope.get("clock") or {}
     applied: dict[str, int] = {}
     is_replay = bool(envelope.get("is_replay"))
     with pool.connect() as conn, conn.cursor() as cur:
         _require_run(cur, run_id, node)  # 403/404 前置校验
+        for record in accepted:
+            if record["type"] == "run.register":
+                agent_enrollment.scope_registration(node, record)
+                instances.scope_registration(node, record)
+                guard_registration(cur, record, node)
         if not Q.begin_batch(
             cur, batch_id=batch_id, run_id=run_id, session_id=envelope["session_id"],
             node_id=node["node_id"], stream=envelope["stream"],

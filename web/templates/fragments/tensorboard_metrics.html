@@ -1,0 +1,15 @@
+<section id="tensorboard-metrics" class="sec" aria-labelledby="tensorboard-title">
+  <link rel="stylesheet" href="/static/css/tensorboard-metrics.css">
+  <h2 id="tensorboard-title">训练指标</h2>
+  <div class="tensorboard-controls">
+    <nav class="tensorboard-groups" data-groups aria-label="指标分组"></nav>
+    <nav aria-label="指标分页">
+      <button type="button" class="btn btn-xs btn-ghost" data-previous disabled>上一页</button>
+      <span data-page aria-live="polite"></span>
+      <button type="button" class="btn btn-xs btn-ghost" data-next disabled>下一页</button>
+    </nav>
+  </div>
+  <p data-status role="status">正在读取指标</p>
+  <div class="tensorboard-grid" data-charts></div>
+  <script defer src="/static/js/tensorboard-metrics.js"></script>
+</section>

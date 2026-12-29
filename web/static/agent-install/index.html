@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>安装训练机采集器 · TrainLive</title>
+  <link rel="stylesheet" href="install.css">
+  <script src="install.js" defer></script>
+</head>
+<body>
+  <main>
+    <nav><a href="/runs">TrainLive / 训练</a></nav>
+    <header>
+      <h1>安装训练机采集器</h1>
+      <p>固定训练机、临时容器和共享训练机的普通账户都可以接入。网页账户中的 API key 用于自主注册训练实例。</p>
+    </header>
+    <section aria-labelledby="auto-title">
+      <h2 id="auto-title">用户自助安装（推荐）</h2>
+      <ol><li>登录 TrainLive，打开<a href="/account">账户与 API key</a>并创建密钥，保存只显示一次的 <code>tlk_</code>。</li>
+      <li>在训练机使用自己的普通账号。若服务器使用内部 CA，从可信渠道取得公共 CA：<a href="trainlive-ca.crt" download>下载站点 CA</a>，保存为 <code>~/trainlive-ca.crt</code>。</li>
+      <li>复制以下命令到训练机终端，替换日志路径与项目名。按提示粘贴 API key。</li></ol>
+      <p>支持 Linux ARM64 与 x86_64、Python 3.12，无需 root 或登记机器。</p>
+      <pre id="auto-command">(
+  set -e
+  endpoint=https://trainlive.example.com
+  ca="$HOME/trainlive-ca.crt"
+  script=$(mktemp)
+  trap 'rm -f -- "$script"' EXIT
+  curl --proto '=https' --cacert "$ca" -fsS \
+    -o "$script" "$endpoint/static/agent-install/bootstrap.sh"
+  PYTHON=python3.12 bash "$script" "$endpoint" "$ca" --logdir "$HOME/tensorboard_log/trainlive_runs" --project training
+)</pre>
+      <button id="copy-auto" type="button">复制自助安装命令</button><span id="auto-feedback" role="status"></span>
+      <p>训练内网访问地址与网页地址不同时，按实际可访问的 HTTPS 地址调整 endpoint。系统已经信任站点证书时，可去掉两个 CA 参数。多个容器共享 HOME 时，为每个容器增加独立的 <code>--profile 容器名</code>（小写字母、数字、短横线）。自动化任务可通过 secret 注入 <code>TRAINLIVE_API_KEY</code>。</p>
+      <p>安装成功后，采集器默认只采集新日志，在<a href="/account">训练实例</a>中可查看状态、任务、撤销与归档。需要使用已登记的机器身份方式时，在命令的 CA 参数后加 <code>--machine</code>。</p>
+    </section>
+    <section aria-labelledby="upload-title">
+      <h2 id="upload-title">开始上报训练数据</h2>
+      <p>让训练框架把 TensorBoard 标量写入日志根目录下的独立实验目录，例如 <code>~/tensorboard_log/trainlive_runs/experiment-001</code>。采集器会将曲线上传到<a href="/runs">训练页面</a>。</p>
+      <p>要同步训练的最终状态，通过 <code>trainlive-tb launch</code> 启动训练，并让训练框架使用 <code>TRAINLIVE_TB_LOGDIR</code>。下面以支持 <code>--logdir</code> 的训练脚本为例。</p>
+      <pre>"$HOME/.local/share/trainlive-tb/venv/bin/trainlive-tb" launch \
+  --source training --run experiment-002 -- \
+  bash -c 'exec python train.py --logdir "$TRAINLIVE_TB_LOGDIR"'</pre>
+    </section>
+    <section aria-labelledby="download-title">
+      <h2 id="download-title">固定节点手动安装 1. 下载安装包</h2>
+      <p>在训练机执行 <code>uname -m</code> 确认架构。以下安装包均需要 Python 3.12，安装时无需访问外网。</p>
+      <fieldset>
+        <legend>训练机架构</legend>
+        <label><input type="radio" name="arch" value="aarch64" checked> ARM64 / aarch64</label>
+        <label><input type="radio" name="arch" value="x86_64"> x86_64</label>
+      </fieldset>
+      <a class="action" id="download" href="trainlive-tb-install-linux-aarch64-cp312.tar.gz" download>下载安装包</a>
+      <a href="SHA256SUMS">查看 SHA-256 校验值</a>
+    </section>
+    <section aria-labelledby="config-title">
+      <h2 id="config-title">2. 生成节点配置</h2>
+      <p>填写管理员分配的节点 ID。令牌由管理员单独提供，保存为 <code>node.token</code>。这个表单在浏览器内生成文件。</p>
+      <form id="settings">
+        <label>TrainLive 地址<input id="endpoint" type="url" value="https://trainlive.example.com" required></label>
+        <label>节点 ID<input id="node" placeholder="worker-01" pattern="[a-z0-9][a-z0-9-]{0,31}" required></label>
+        <label>训练日志根目录<input id="root" value="~/tensorboard_log/trainlive_runs" required></label>
+        <label>网页项目名<input id="project" value="training" required></label>
+        <label class="option"><input id="history" type="checkbox"> 同时补传目录里的历史指标</label>
+        <button type="submit">下载 setup.json</button>
+      </form>
+      <p>如训练机需要站点的内部 CA，将证书保存为 <code>trainlive-ca.crt</code>。请从已受信任的站点或管理员处获取。<a href="trainlive-ca.crt" download>下载站点 CA</a></p>
+    </section>
+    <section aria-labelledby="install-title">
+      <h2 id="install-title">3. 在训练机执行安装</h2>
+      <p>把安装包、<code>setup.json</code>、<code>node.token</code> 和需要的 CA 证书放在训练机的同一目录，在该目录打开终端。</p>
+      <pre id="command">tar -xzf trainlive-tb-install-linux-aarch64-cp312.tar.gz
+cd trainlive-tb-install
+bash install.sh --config ../setup.json</pre>
+      <button id="copy" type="button">复制命令</button><span id="feedback" role="status"></span>
+      <p>看到「安装成功」后，可在 <a href="/runs">训练页面</a> 查看指标。每个训练任务应使用配置根目录下的独立日志目录。需要上报心跳和退出结果时，用 <code>trainlive-tb launch</code> 包住原有训练命令。</p>
+    </section>
+  </main>
+</body>
+</html>

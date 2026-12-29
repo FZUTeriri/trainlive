@@ -1,6 +1,6 @@
 """鉴权依赖（docs/03 §2 F12）。
 
-- 上报类：`Authorization: Bearer <node_token>` → 查 `nodes.token_sha256`（明文不落库）。
+- 上报类：Bearer 凭据可以是固定节点令牌、机器签发的用户令牌、个人 API Key 或训练实例令牌。
 - 查询类：信任 nginx 注入的 `X-TL-User`，应用侧不做用户鉴权。
 - 管理员动作：`X-TL-Admin-Token`（与环境变量常量时间比较）。
 """
@@ -11,9 +11,12 @@ import logging
 
 from fastapi import Header, Request
 
+from .. import agent_enrollment
 from ..db import queries as Q
 from ..db import settings
+from . import instances
 from .errors import ApiError
+from .user_keys import find_user_key, user_key_node
 
 log = logging.getLogger("trainlive.auth")
 
@@ -28,7 +31,28 @@ def bearer_token(authorization: str | None) -> str | None:
     return token or None
 
 
-def require_node(authorization: str | None = Header(default=None)) -> dict:
+def require_node(request: Request, authorization: str | None = Header(default=None)) -> dict:
+    """Resolve upload credentials and scope user credentials to training endpoints."""
+    token = bearer_token(authorization)
+    if not token:
+        raise ApiError("unauthorized", "missing bearer token", status=401)
+    instance = instances.authenticate(request, token)
+    if instance is not None:
+        return instance
+    if token.startswith("tlk_"):
+        key = find_user_key(token)
+        if not key:
+            raise ApiError("unauthorized", "invalid or revoked user API key", status=401)
+        instances.guard_route(request)
+        return user_key_node(key)
+    scoped = agent_enrollment.use_agent_token(request, token)
+    if scoped is not None:
+        return scoped
+    return require_machine_node(authorization)
+
+
+def require_machine_node(authorization: str | None = Header(default=None)) -> dict:
+    """Keep hardware, files and archive operations on the fixed-node channel."""
     token = bearer_token(authorization)
     if not token:
         raise ApiError("unauthorized", "missing bearer token", status=401)

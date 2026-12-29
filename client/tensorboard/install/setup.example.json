@@ -1,0 +1,7 @@
+{
+  "endpoint": "https://trainlive.example.com",
+  "node_id": "worker-01",
+  "log_root": "~/tensorboard_log/trainlive_runs",
+  "project": "training",
+  "history": "new"
+}

@@ -15,8 +15,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from . import __version__
-from . import maintenance
-from .api import archive, datasets, ingest, ops, query
+from . import agent_enrollment, maintenance
+from .api import archive, datasets, ingest, instances, ops, query, user_keys
 from .api.errors import install_error_handlers
 from .api.middleware import GzipRequestMiddleware, SlowRequestLogMiddleware
 from .db import migrate, pool, settings
@@ -77,6 +77,9 @@ app.include_router(query.router, prefix="/api/v1")
 app.include_router(archive.router, prefix="/api/v1")
 app.include_router(datasets.router, prefix="/api/v1")
 app.include_router(ops.router, prefix="/api/v1")
+app.include_router(user_keys.router, prefix="/api/v1")
+app.include_router(instances.router, prefix="/api/v1")
+app.include_router(agent_enrollment.router)
 
 # ---------------------------------------------------------------------------
 # web-ui 的页面路由（server/app/pages.py，归 web-ui 所有）

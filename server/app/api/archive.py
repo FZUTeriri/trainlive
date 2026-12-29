@@ -8,7 +8,7 @@ from fastapi import APIRouter, Body, Depends, Header, Query, Response
 
 from ..db import queries as Q
 from ..models import records as R
-from .deps import check_admin_token, request_body, require_admin, require_node
+from .deps import check_admin_token, request_body, require_admin, require_machine_node
 from .errors import ApiError
 
 log = logging.getLogger("trainlive.api.archive")
@@ -78,7 +78,7 @@ def list_archive_jobs(state: str | None = None, asset_id: str | None = None,
     """`lease=true` 时原子领取一个作业（节点侧 agent 用；需要节点 token）。"""
     owner = None
     if lease:
-        node = require_node(authorization)
+        node = require_machine_node(authorization)
         if node_id and node_id != node["node_id"]:
             raise ApiError("forbidden_node", "token does not belong to this node", status=403)
         node_id = node_id or node["node_id"]
@@ -91,10 +91,10 @@ def list_archive_jobs(state: str | None = None, asset_id: str | None = None,
 # --------------------------------------------------------------------------- v1.3 lease
 @router.post("/archive/lease")
 def lease_job(node_id: str | None = None, lease_s: int = 300,
-              node: dict = Depends(require_node)) -> dict:
+              node: dict = Depends(require_machine_node)) -> dict:
     """节点原子领取一个 `queued` 作业（BST 语义见 docs/03 §5 v1.3）。
 
-    - **Bearer + `require_node`**：agent 不需要也不允许持有 UI 的 basic-auth 口令；
+    - **Bearer + `require_machine_node`**：agent 不需要也不允许持有 UI 的 basic-auth 口令；
     - `FOR UPDATE SKIP LOCKED` 保证多 agent 并发领取不重复；
     - 响应带 `resume.files[{relpath,bytes_done,done}]`，agent 据此跳过已传完的文件
       （幂等续传）；无作业时 `{"job": null}`。
@@ -139,7 +139,7 @@ def upload_job_file(job_id: str, relpath: str = Query(...), offset: int = Query(
                     probe: int = Query(default=0), link_to: str | None = Query(default=None),
                     body: bytes = Depends(request_body),
                     content_range: str | None = Header(default=None),
-                    node: dict = Depends(require_node)) -> dict:
+                    node: dict = Depends(require_machine_node)) -> dict:
     """分块上传（docs/03 §5 v1.3 三种语义）。
 
     1. `link_to=<relpath>`：空体 + 硬链接还原（**零字节传输**，F5 去重验收前提）；
@@ -186,7 +186,7 @@ def _parse_content_range_offset(value: str, *, default: int) -> int:
 
 @router.post("/archive/jobs/{job_id}/files/finalize")
 def finalize_job_file(job_id: str, payload: dict = Body(...),
-                      node: dict = Depends(require_node)) -> dict:
+                      node: dict = Depends(require_machine_node)) -> dict:
     """把一个 `.part` 定稿为最终文件（`os.rename`，同分区原子）。"""
     relpath = payload.get("relpath")
     if not relpath:
@@ -202,7 +202,7 @@ def finalize_job_file(job_id: str, payload: dict = Body(...),
 # --------------------------------------------------------------------------- M7
 @router.post("/archive/jobs/{job_id}/progress")
 def job_progress(job_id: str, payload: dict = Body(...),
-                 node: dict = Depends(require_node)) -> dict:
+                 node: dict = Depends(require_machine_node)) -> dict:
     job = Q.get_archive_job(job_id)
     if not job:
         raise ApiError("not_found", f"job {job_id} not found", status=404)
@@ -216,7 +216,7 @@ def job_progress(job_id: str, payload: dict = Body(...),
 # --------------------------------------------------------------------------- M8
 @router.post("/archive/jobs/{job_id}/complete")
 def complete_job(job_id: str, payload: dict = Body(default={}),
-                 node: dict = Depends(require_node)) -> dict:
+                 node: dict = Depends(require_machine_node)) -> dict:
     job = Q.get_archive_job(job_id)
     if not job:
         raise ApiError("not_found", f"job {job_id} not found", status=404)

@@ -1835,6 +1835,7 @@ def norm_incremental(payload: Any) -> dict:
     hw_raw = data.get("hw_latest") if data.get("hw_latest") is not None else data.get("hw")
     return {
         "next_seq": as_int(data.get("next_seq")) or 0,
+        "metrics_seq_max": as_int(data.get("metrics_seq_max")),
         "server_ts_unix_ms": ms_from(data.get("server_ts_unix_ms")) or now_ms(),
         "run": {
             "status": run_raw.get("status"),
@@ -2184,6 +2185,24 @@ def page_overview(request: Request) -> HTMLResponse:
     return render("pages/overview.html", ctx)
 
 
+@router.get("/account", response_class=HTMLResponse)
+def page_account(request: Request) -> Response:
+    username = request.headers.get("X-TL-User", "").strip()
+    if not username:
+        return HTMLResponse("请先登录 TrainLive。", status_code=401)
+    ctx = base_context(PageIssues(), active_nav="account", title="账户与 API Key")
+    ctx["account_username"] = username
+    return render("pages/account.html", ctx)
+
+
+@router.get("/logout", response_class=HTMLResponse, include_in_schema=False)
+def page_logout() -> Response:
+    return HTMLResponse(
+        templates().get_template("pages/logout.html").render(),
+        headers={"Clear-Site-Data": '\"cookies\"', "Cache-Control": "no-store"},
+    )
+
+
 @router.get("/runs", response_class=HTMLResponse)
 def page_runs(
     request: Request,
@@ -2245,10 +2264,11 @@ def page_run_detail(request: Request, run_id: str) -> Response:
         ctx.update({"run_id": run_id, "run": None})
         return render("pages/run_detail.html", ctx)
 
+    tensorboard = run["framework"].get("name") == "tensorboard"
     metrics_raw = call(
         "get_run_metrics",
         run_id,
-        streams=("train", "val"),
+        streams=("train", "val", "aux") if tensorboard else ("train", "val"),
         metrics=None,
         from_step=None,
         to_step=None,
@@ -2284,6 +2304,7 @@ def page_run_detail(request: Request, run_id: str) -> Response:
     ctx.update(
         {
             "run": run,
+            "tensorboard": tensorboard,
             "metrics": metrics,
             "events": events,
             "hw_latest": hw_latest,

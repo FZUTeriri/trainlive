@@ -15,7 +15,7 @@ from fastapi import APIRouter, Body, Depends, Header, Query
 from ..db import queries as Q
 from ..db import settings
 from ..models import records as R
-from .deps import bearer_token, require_node
+from .deps import bearer_token, require_machine_node
 from .errors import ApiError
 
 log = logging.getLogger("trainlive.api.datasets")
@@ -55,7 +55,7 @@ def register_dataset(payload: dict = Body(...),
                      authorization: str | None = Header(default=None)) -> dict:
     """登记数据集条目。节点侧带 token；UI 侧由 nginx auth_basic 保护。"""
     if authorization:
-        node = require_node(authorization)
+        node = require_machine_node(authorization)
         node_id = node["node_id"]
     else:
         node_id = None

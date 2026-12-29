@@ -1,0 +1,18 @@
+{
+  "endpoint": "https://trainlive.example.com",
+  "node_id": "worker-01",
+  "token_file": "node.token",
+  "ca_file": "trainlive-ca.crt",
+  "state": "state.sqlite3",
+  "interval_seconds": 1,
+  "max_queue_bytes": 67108864,
+  "sources": [
+    {
+      "name": "training",
+      "root": "~/tensorboard_log/trainlive_runs",
+      "project": "training",
+      "run_depth": 1,
+      "history": "all"
+    }
+  ]
+}

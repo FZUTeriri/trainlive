@@ -1,0 +1,13 @@
+[Unit]
+Description=TrainLive TensorBoard collector
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/share/trainlive-tb/venv/bin/trainlive-tb run
+Environment=PYTHONPATH= PYTHONHOME=
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+
+[Install]
+WantedBy=default.target

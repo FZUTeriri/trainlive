@@ -24,6 +24,10 @@ htmlcov/
 .coverage
 node_modules/
 
+# 训练机安装包由 client/tensorboard/install/build_bundle.py 生成
+/web/static/agent-install/SHA256SUMS
+/web/static/agent-install/*.tar.gz
+
 # --- 运行期数据 ---
 *.log
 *.sqlite

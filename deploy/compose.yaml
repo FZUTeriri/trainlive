@@ -73,6 +73,7 @@ services:
         condition: service_healthy
     environment:
       TRAINLIVE_LOG_LEVEL: INFO
+      TRAINLIVE_INSTANCE_ADMINS: ${TRAINLIVE_INSTANCE_ADMINS:-}
       TRAINLIVE_AUTO_MIGRATE: "1"                 # 启动时按文件名顺序迁移（幂等 + advisory lock）
       TRAINLIVE_DB_HOST: trainlive-postgres
       TRAINLIVE_DB_NAME: trainlive
